@@ -1,11 +1,10 @@
 #ifndef FEEDER_OLED_SSD1306_H
 #define FEEDER_OLED_SSD1306_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 #include "esp_err.h"
 
 #define OLED_SSD1306_WIDTH 128
@@ -18,11 +17,11 @@ typedef struct {
     gpio_num_t scl_gpio;
     uint32_t frequency_hz;
     uint8_t address;
+    uint8_t fallback_address;
 } oled_ssd1306_config_t;
 
 typedef struct {
-    oled_ssd1306_config_t config;
-    bool initialized;
+    i2c_master_dev_handle_t device;
 } oled_ssd1306_t;
 
 esp_err_t oled_ssd1306_init(

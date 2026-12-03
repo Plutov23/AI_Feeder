@@ -4,10 +4,10 @@
 #include <string.h>
 
 #include "feeder_log.h"
-#include "freertos/FreeRTOS.h"
 
 #define OLED_CONTROL_COMMAND 0x00
 #define OLED_CONTROL_DATA 0x40
+#define OLED_I2C_TIMEOUT_MS 100
 
 typedef struct {
     char character;
@@ -73,12 +73,11 @@ static esp_err_t oled_write(
     uint8_t buffer[OLED_SSD1306_WIDTH + 1];
     buffer[0] = control;
     memcpy(&buffer[1], data, data_length);
-    return i2c_master_write_to_device(
-        display->config.i2c_port,
-        display->config.address,
+    return i2c_master_transmit(
+        display->device,
         buffer,
         data_length + 1,
-        pdMS_TO_TICKS(100)
+        OLED_I2C_TIMEOUT_MS
     );
 }
 
@@ -131,54 +130,74 @@ esp_err_t oled_ssd1306_init(
     if (display == NULL || config == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-
-    i2c_config_t i2c_config = {
-        .mode = I2C_MODE_MASTER,
-        .sda_io_num = config->sda_gpio,
-        .scl_io_num = config->scl_gpio,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = config->frequency_hz,
-        .clk_flags = 0,
-    };
-    FEEDER_RETURN_ON_ERROR(
-        OLED, i2c_param_config(config->i2c_port, &i2c_config), "配置 I2C 失败"
-    );
-
-    esp_err_t install_result = i2c_driver_install(
-        config->i2c_port,
-        I2C_MODE_MASTER,
-        0,
-        0,
-        0
-    );
-    if (install_result != ESP_OK && install_result != ESP_ERR_INVALID_STATE) {
-        return install_result;
+    if (display->device != NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    display->config = *config;
-    display->initialized = true;
+    const i2c_master_bus_config_t bus_config = {
+        .i2c_port = config->i2c_port,
+        .sda_io_num = config->sda_gpio,
+        .scl_io_num = config->scl_gpio,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus;
+    FEEDER_RETURN_ON_ERROR(
+        OLED, i2c_new_master_bus(&bus_config, &bus), "创建 I2C 总线失败"
+    );
+
+    uint8_t address = config->address;
+    esp_err_t result = i2c_master_probe(bus, address, OLED_I2C_TIMEOUT_MS);
+    if (result == ESP_ERR_NOT_FOUND && config->fallback_address != 0) {
+        FEEDER_LOGW(OLED, "地址 0x%02X 无应答 | 尝试 0x%02X",
+                    (unsigned)address, (unsigned)config->fallback_address);
+        address = config->fallback_address;
+        result = i2c_master_probe(bus, address, OLED_I2C_TIMEOUT_MS);
+    }
+    if (result != ESP_OK) {
+        FEEDER_LOGE(OLED, "I2C 探测失败 | 地址=0x%02X | %s",
+                    (unsigned)address, esp_err_to_name(result));
+        goto release_bus;
+    }
+    FEEDER_LOGI(OLED, "I2C 探测成功 | 地址=0x%02X", (unsigned)address);
+
+    const i2c_device_config_t device_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = address,
+        .scl_speed_hz = config->frequency_hz,
+    };
+    result = i2c_master_bus_add_device(bus, &device_config, &display->device);
+    if (result != ESP_OK) {
+        goto release_bus;
+    }
 
     const uint8_t init_commands[] = {
         0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
         0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1,
         0xDB, 0x30, 0xA4, 0xA6, 0x8D, 0x14, 0xAF,
     };
-    FEEDER_RETURN_ON_ERROR(
-        OLED,
-        oled_write_commands(
-            display,
-            init_commands,
-            sizeof(init_commands)
-        ),
-        "发送初始化命令失败"
-    );
-    return oled_ssd1306_clear(display);
+    result = oled_write_commands(display, init_commands, sizeof(init_commands));
+    if (result == ESP_OK) {
+        result = oled_ssd1306_clear(display);
+    } else {
+        FEEDER_LOGE(OLED, "发送初始化命令失败 | %s", esp_err_to_name(result));
+    }
+    if (result == ESP_OK) {
+        return ESP_OK;
+    }
+
+    i2c_master_bus_rm_device(display->device);
+    display->device = NULL;
+
+release_bus:
+    i2c_del_master_bus(bus);
+    return result;
 }
 
 esp_err_t oled_ssd1306_clear(oled_ssd1306_t *display)
 {
-    if (display == NULL || !display->initialized) {
+    if (display == NULL || display->device == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -207,7 +226,7 @@ esp_err_t oled_ssd1306_write_text(
     const char *text
 )
 {
-    if (display == NULL || text == NULL || !display->initialized ||
+    if (display == NULL || text == NULL || display->device == NULL ||
         page >= OLED_SSD1306_PAGE_COUNT || column >= OLED_SSD1306_WIDTH) {
         return ESP_ERR_INVALID_ARG;
     }

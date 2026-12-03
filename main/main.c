@@ -1,7 +1,43 @@
 #include "feeder_board_config.h"
 #include "feeder_log.h"
 
-#if FEEDER_HX711_TEST_ONLY
+#if FEEDER_OLED_TEST_ONLY
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "oled_ssd1306.h"
+
+#define OLED_POWER_UP_DELAY_MS 200
+
+void app_main(void)
+{
+    feeder_log_boot();
+    vTaskDelay(pdMS_TO_TICKS(OLED_POWER_UP_DELAY_MS));
+
+    static oled_ssd1306_t display;
+    const oled_ssd1306_config_t config = {
+        .i2c_port = FEEDER_OLED_I2C_PORT,
+        .sda_gpio = FEEDER_OLED_SDA_GPIO,
+        .scl_gpio = FEEDER_OLED_SCL_GPIO,
+        .frequency_hz = FEEDER_OLED_I2C_FREQUENCY_HZ,
+        .address = FEEDER_OLED_I2C_ADDRESS,
+        .fallback_address = 0x3D,
+    };
+
+    FEEDER_LOGI(OLED, "I2C 测试 | SCL=GPIO%d | SDA=GPIO%d | %u Hz",
+                (int)config.scl_gpio, (int)config.sda_gpio,
+                (unsigned)config.frequency_hz);
+    esp_err_t result = oled_ssd1306_init(&display, &config);
+    if (result == ESP_OK) {
+        result = oled_ssd1306_write_text(&display, 0, 0, "123");
+    }
+    if (result != ESP_OK) {
+        FEEDER_LOGE(OLED, "显示测试失败 | %s", esp_err_to_name(result));
+        return;
+    }
+    FEEDER_LOGI(OLED, "已发送显示内容 | 123");
+}
+
+#elif FEEDER_HX711_TEST_ONLY
 #include "feeder_hx711_test.h"
 
 void app_main(void)

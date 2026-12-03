@@ -2,7 +2,6 @@
 #define FEEDER_BOARD_CONFIG_H
 
 #include "driver/gpio.h"
-#include "driver/i2c.h"
 #include "driver/ledc.h"
 
 /*
@@ -17,7 +16,8 @@
 
 #define FEEDER_ENABLE_HARDWARE_TEST_TASK 1
 #define FEEDER_SERVO_AUTO_TEST 1
-#define FEEDER_HX711_TEST_ONLY 1
+#define FEEDER_HX711_TEST_ONLY 0
+#define FEEDER_OLED_TEST_ONLY 1
 
 #define FEEDER_ANY_MODULE_ENABLED \
     (FEEDER_ENABLE_HX711 || FEEDER_ENABLE_DS1302 || \
@@ -44,9 +44,9 @@
 
 /* SSD1306 OLED, 128x64, I2C address 0x3C. */
 #define FEEDER_OLED_I2C_PORT I2C_NUM_0
-#define FEEDER_OLED_SDA_GPIO GPIO_NUM_8
-#define FEEDER_OLED_SCL_GPIO GPIO_NUM_9
-#define FEEDER_OLED_I2C_FREQUENCY_HZ 400000
+#define FEEDER_OLED_SDA_GPIO GPIO_NUM_18
+#define FEEDER_OLED_SCL_GPIO GPIO_NUM_17
+#define FEEDER_OLED_I2C_FREQUENCY_HZ 100000
 #define FEEDER_OLED_I2C_ADDRESS 0x3C
 
 /* SG90 positional servo, configured for 90 degrees of travel at 50 Hz. */
