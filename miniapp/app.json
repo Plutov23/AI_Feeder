@@ -5,9 +5,9 @@
   "window": {
     "navigationStyle": "custom",
     "navigationBarTextStyle": "black",
-    "navigationBarTitleText": "AI 喂养分析",
-    "navigationBarBackgroundColor": "#f2f4f3",
-    "backgroundColor": "#f2f4f3",
+    "navigationBarTitleText": "智能喂食器",
+    "navigationBarBackgroundColor": "#ffffff",
+    "backgroundColor": "#f3f7f7",
     "backgroundTextStyle": "light"
   },
   "style": "v2",
