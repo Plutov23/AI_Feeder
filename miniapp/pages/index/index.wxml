@@ -25,9 +25,18 @@
       <view class="panel readings">
         <view class="reading">
           <text class="field-label">当前余粮</text>
-          <view class="reading-value">
+          <view wx:if="{{weightSensorEnabled}}" class="reading-value">
             <text class="numeric">{{feederData.weight}}</text>
             <text wx:if="{{feederData.hasWeight}}" class="field-label">g</text>
+          </view>
+          <text wx:else class="caption">待接入称重</text>
+        </view>
+        <view class="metric-divider"></view>
+        <view class="reading">
+          <text class="field-label">今日红外检测次数</text>
+          <view class="reading-value">
+            <text class="numeric">{{feederData.count}}</text>
+            <text wx:if="{{feederData.hasCount}}" class="field-label">次</text>
           </view>
         </view>
       </view>
@@ -50,7 +59,7 @@
               disabled="{{deviceStatus !== '1' || !feederData.hasScheduleProperties || schedulePending}}" />
           </view>
           <view class="detail-row">
-            <text class="caption">{{scheduleStatus || '联调中，仅保存计划'}}</text>
+            <text class="caption">{{scheduleStatus || '按设备时间出粮'}}</text>
             <button class="refresh-button" bindtap="saveSchedule" loading="{{schedulePending}}"
               disabled="{{deviceStatus !== '1' || !feederData.hasScheduleProperties || schedulePending || !scheduleDraft}}">保存</button>
           </view>
@@ -62,7 +71,7 @@
           disabled="{{deviceStatus !== '1' || !feederData.hasFeedProperties || feedPending}}">
           {{feedPending ? '等待回执' : '立即出粮'}}
         </button>
-        <text class="caption">{{cloudConnected && (!feederData.hasFeedProperties || !feederData.hasScheduleProperties) ? '等待发布 OneNET 喂食器物模型' : feedStatus}}</text>
+        <text class="caption">{{cloudConnected && !feederData.hasFeedProperties ? '等待发布 OneNET 出粮属性' : feedStatus}}</text>
         <text wx:if="{{lastFeedLabel !== '暂无回执'}}" class="caption">{{lastFeedLabel}}</text>
       </view>
     </view>
@@ -71,70 +80,81 @@
       <view class="page-heading">
         <view>
           <view class="page-title">AI 喂养分析</view>
-          <view class="caption">模拟记录{{lastAnalysisTime ? ' · 最近分析 ' + lastAnalysisTime : ''}}</view>
+          <view wx:if="{{lastAnalysisTime}}" class="caption">最近分析 {{lastAnalysisTime}}</view>
+        </view>
+      </view>
+
+      <view>
+        <view class="section-title">今日喂食报告</view>
+        <view class="panel evidence-panel">
+          <text wx:if="{{feedHistoryError}}" class="caption">出粮统计读取失败</text>
+          <text wx:elif="{{!dailyFeedSummary}}" class="caption">正在读取出粮统计</text>
+          <block wx:else>
+            <view class="detail-row">
+              <text>手动出粮</text>
+              <text>完成 {{dailyFeedSummary.manual.completed}} 次 · 失败 {{dailyFeedSummary.manual.failed}} 次</text>
+            </view>
+            <view class="detail-row bordered">
+              <text>定时出粮</text>
+              <text>完成 {{dailyFeedSummary.scheduled.completed}} 次 · 失败 {{dailyFeedSummary.scheduled.failed}} 次</text>
+            </view>
+            <view class="detail-row bordered">
+              <text>最近一次出粮</text>
+              <text wx:if="{{dailyFeedSummary.latest}}">{{dailyFeedSummary.latest.displayTime}} · {{dailyFeedSummary.latest.source}} · {{dailyFeedSummary.latest.result}}</text>
+              <text wx:else>今日暂无记录</text>
+            </view>
+          </block>
+          <view class="detail-row bordered">
+            <text>今日红外检测</text>
+            <text>{{cloudConnected ? (feederData.hasCount ? feederData.count + ' 次' : '等待设备上报') : cloudStatus}}</text>
+          </view>
+          <view class="detail-row bordered">
+            <text>当前余粮</text>
+            <text>{{weightSensorEnabled ? (feederData.hasWeight ? feederData.weight + ' g' : '等待设备上报') : '待接入称重'}}</text>
+          </view>
         </view>
       </view>
 
       <view class="panel analysis-panel">
-        <text wx:if="{{isAnalyzing}}" class="analysis-message">{{statusText}}</text>
-        <block wx:elif="{{analysisReport}}">
-          <view class="analysis-summary">
-            <view class="analysis-conclusion">{{analysisReport.conclusion}}</view>
-            <text wx:if="{{analysisReport.observation}}" class="analysis-copy">{{analysisReport.observation}}</text>
-            <view wx:if="{{analysisReport.facts.length}}" class="analysis-facts">
-              <view wx:for="{{analysisReport.facts}}" wx:key="label" class="analysis-fact">
-                <text class="analysis-fact-label">{{item.label}}</text>
-                <text class="analysis-fact-value numeric">{{item.value}}</text>
-              </view>
-            </view>
-          </view>
-          <view class="analysis-guidance">
-            <view class="analysis-row">
-              <text class="analysis-row-label">现在怎么做</text>
-              <text class="analysis-copy">{{analysisReport.action}}</text>
-            </view>
-            <view class="analysis-row">
-              <text class="analysis-row-label">何时就医</text>
-              <text class="analysis-copy">{{analysisReport.care}}</text>
-            </view>
-            <block wx:if="{{analysisReport.details}}">
-              <button class="analysis-details-button" bindtap="toggleAnalysisDetails"
-                aria-expanded="{{analysisDetailsOpen}}">{{analysisDetailsOpen ? '收起完整回复' : '查看完整回复'}}</button>
-              <text wx:if="{{analysisDetailsOpen}}" class="analysis-text" user-select>{{analysisReport.details}}</text>
-            </block>
-          </view>
+        <text wx:if="{{isAnalyzing}}" class="analysis-message">{{analysisStatus}}</text>
+        <block wx:else>
+          <text wx:if="{{aiAnalysis}}" class="analysis-message analysis-text" user-select>{{aiAnalysis}}</text>
+          <text wx:if="{{analysisStatus}}" class="caption analysis-status">{{analysisStatus}}</text>
+          <text wx:elif="{{!aiAnalysis}}" class="analysis-message">{{deviceStatus === '1' ? '分析内容来自今日设备记录' : '设备上线后可分析'}}</text>
         </block>
-        <text wx:else class="analysis-message analysis-text" user-select>{{aiAnalysis}}</text>
-        <view wx:if="{{!isAnalyzing && statusText !== '云端已同步' && statusText !== '正在连接' && statusText !== '分析完成'}}"
-          class="caption analysis-status">{{statusText}}</view>
       </view>
 
       <button class="primary-button" bindtap="analyzeWithDeepSeek"
-        loading="{{isAnalyzing}}" disabled="{{isAnalyzing}}"
-        aria-label="分析模拟喂食记录">{{isAnalyzing ? '分析中' : '分析模拟记录'}}</button>
+        loading="{{isAnalyzing}}" disabled="{{isAnalyzing || deviceStatus !== '1' || !dailyFeedSummary || feedHistoryError}}"
+        aria-label="分析今日记录">{{isAnalyzing ? '分析中' : '分析今日记录'}}</button>
 
       <view>
         <view class="section-title">设备记录</view>
         <view class="panel evidence-panel">
-          <view class="trend-header">
-            <text class="field-label">余粮变化趋势</text>
-            <text wx:if="{{weightTrend.delta}}" class="trend-value numeric">{{weightTrend.delta}}</text>
+          <text class="field-label">今日出粮记录</text>
+          <view wx:for="{{feedHistory}}" wx:key="id" class="detail-row bordered">
+            <text>{{item.displayTime}} · {{item.source}}</text>
+            <text>{{item.result}}</text>
           </view>
-          <block wx:if="{{weightTrend.bars.length}}">
-            <view class="trend-chart" aria-label="过去24小时余粮变化">
-              <view wx:for="{{weightTrend.bars}}" wx:key="index" class="trend-slot">
-                <view wx:if="{{item.height}}" class="trend-bar {{item.latest ? 'is-latest' : ''}}"
-                  style="height: {{item.height}}px;"></view>
-              </view>
+          <text wx:if="{{feedHistoryError}}" class="caption">历史记录读取失败</text>
+          <text wx:elif="{{!feedHistory.length}}" class="caption">{{feedHistoryLoading ? '读取中' : '今日暂无出粮记录'}}</text>
+          <block wx:if="{{weightSensorEnabled}}">
+            <view class="trend-header">
+              <text class="field-label">余粮变化趋势</text>
+              <text wx:if="{{weightTrend.delta}}" class="trend-value numeric">{{weightTrend.delta}}</text>
             </view>
-            <view class="trend-axis caption"><text>24 小时前</text><text>现在</text></view>
+            <block wx:if="{{weightTrend.bars.length}}">
+              <view class="trend-chart" aria-label="过去24小时余粮变化">
+                <view wx:for="{{weightTrend.bars}}" wx:key="index" class="trend-slot">
+                  <view wx:if="{{item.height}}" class="trend-bar {{item.latest ? 'is-latest' : ''}}"
+                    style="height: {{item.height}}px;"></view>
+                </view>
+              </view>
+              <view class="trend-axis caption"><text>24 小时前</text><text>现在</text></view>
+            </block>
+            <view wx:elif="{{legacyFoodTrend}}" class="trend-empty caption">{{legacyFoodTrend}}</view>
+            <view wx:else class="trend-empty caption">{{weightTrend.error ? '读取历史记录失败' : '等待余粮历史上报'}}</view>
           </block>
-          <view wx:elif="{{legacyFoodTrend}}" class="trend-empty caption">{{legacyFoodTrend}}</view>
-          <view wx:else class="trend-empty caption">{{weightTrend.error ? '读取历史记录失败' : '等待余粮历史上报'}}</view>
-          <view class="detail-row bordered">
-            <text>今日进食次数</text>
-            <text>{{feederData.hasCount ? feederData.count + ' 次' : (dailyEatingCount !== '--' ? dailyEatingCount + ' 次' : '—')}}</text>
-          </view>
           <view class="detail-row bordered">
             <text>最近进食时间</text>
             <text>{{lastEatingTime === '--:--' ? '—' : lastEatingTime}}</text>

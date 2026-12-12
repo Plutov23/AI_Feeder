@@ -5,8 +5,15 @@ const FEEDER_PROPERTIES = Object.freeze({
   time: 'aif_time',
   timer: 'aif_timer',
   feed: 'aif_feed',
-  result: 'aif_result'
+  result: 'aif_result',
+  aiInput: 'aif_ai_input'
 })
+
+function readDailyAnalysis(value) {
+  if (typeof value !== 'string') return null
+  const match = /^(ai-[a-z0-9-]+)\|(\d{4}-\d{2}-\d{2})\|(running|ok|error)\|([\s\S]*)$/.exec(value)
+  return match ? { id: match[1], date: match[2], state: match[3], text: match[4] } : null
+}
 
 function readNumber(value) {
   if (typeof value !== 'number' &&
@@ -81,6 +88,40 @@ function readFeederProperties(properties) {
     feedReceipt: result.receipt,
     resultAt: result.receipt ? reportTimestamp(values[FEEDER_PROPERTIES.result]?.time) : null
   }
+}
+
+function readFeedHistory(items, start, end) {
+  const records = []
+  for (const item of items) {
+    const { receipt } = readResult(item?.value)
+    const scheduled = receipt?.source === 'timer'
+    const time = reportTimestamp(scheduled ? receipt.at : item?.time)
+    if (time === null || time < start || time > end || receipt?.mode !== 'servo') continue
+    records.push({
+      id: receipt.id,
+      time,
+      scheduled,
+      ok: receipt.ok,
+      source: scheduled ? '定时出粮' : '手动出粮',
+      result: receipt.ok ? '动作已完成' : '动作失败'
+    })
+  }
+  const seen = new Set()
+  return records.sort((a, b) => a.time - b.time).filter(item => {
+    if (seen.has(item.id)) return false
+    seen.add(item.id)
+    return true
+  }).reverse()
+}
+
+function summarizeFeedHistory(records) {
+  const manual = { completed: 0, failed: 0 }
+  const scheduled = { completed: 0, failed: 0 }
+  for (const record of records) {
+    const totals = record.scheduled ? scheduled : manual
+    totals[record.ok ? 'completed' : 'failed']++
+  }
+  return { manual, scheduled, latest: records[0] || null }
 }
 
 function summarizeWeightHistory(items, start, end) {
@@ -168,6 +209,6 @@ function formatFeederAnalysis(reply) {
 }
 
 module.exports = {
-  FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, reportTimestamp,
-  summarizeWeightHistory, formatFeederAnalysis
+  FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp, readDailyAnalysis,
+  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis
 }

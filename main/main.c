@@ -46,8 +46,29 @@ void app_main(void)
     feeder_hx711_test_run();
 }
 
+#elif FEEDER_PERIPHERALS_ONLY
+#include "feeder_hardware.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+void app_main(void)
+{
+    feeder_log_boot();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_err_t err = feeder_hardware_init();
+    if (err != ESP_OK) {
+        FEEDER_LOGW(HW, "部分外设初始化失败 | %s", esp_err_to_name(err));
+    }
+    err = feeder_hardware_start_test_task();
+    if (err != ESP_OK) {
+        FEEDER_LOGE(HW, "采样任务启动失败 | %s", esp_err_to_name(err));
+    }
+}
+
 #else
+#include <inttypes.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +86,7 @@ void app_main(void)
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mqtt_client.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #define WIFI_CONNECTED_BIT BIT0
@@ -72,8 +94,24 @@ void app_main(void)
 #define WIFI_MAXIMUM_RETRY 10
 #define HTTP_RESPONSE_BUFFER_SIZE 8192
 #define AI_REPLY_BUFFER_SIZE 513
+#define AI_INPUT_MAX_LENGTH 256
+#define AI_TEXT_BUFFER_SIZE 448
+#define AI_ID_MAX_LENGTH 32
 #define DEEPSEEK_MAX_RETRIES 3
 #define DEEPSEEK_RETRY_DELAY_MS 3000
+#define FEED_ID_MAX_LENGTH 32
+#define RECENT_FEED_COUNT 8
+#define SCHEDULE_ENABLED_BIT 0x8000U
+#define SCHEDULE_DEFAULT_MINUTE (8U * 60U)
+#define SCHEDULE_POLL_MS 250
+#define SCHEDULE_REPORT_RETRY_MS 15000
+#define SCHEDULE_RECORD_LIMIT 14
+#define SCHEDULE_RTC_OFFSET "+08:00"
+#define IR_REPORT_POLL_MS 250
+#define IR_REPORT_REFRESH_MS 60000
+#define WEIGHT_TEST_INTERVAL_MS 2000
+#define WEIGHT_TEST_STEP_G 100
+#define WEIGHT_TEST_MAX_G 1000
 
 typedef struct {
     char *data;
@@ -83,12 +121,26 @@ typedef struct {
 
 static EventGroupHandle_t wifi_event_group;
 static SemaphoreHandle_t ai_task_gate;
+static SemaphoreHandle_t feed_task_gate;
+static char active_feed_id[FEED_ID_MAX_LENGTH + 1];
+static struct {
+    char id[FEED_ID_MAX_LENGTH + 1];
+    bool ok;
+} recent_feeds[RECENT_FEED_COUNT];
+static size_t next_feed_slot;
 static esp_mqtt_client_handle_t mqtt_client;
-static bool mqtt_connected;
+static atomic_bool mqtt_connected;
+static atomic_uint mqtt_connection_count;
+static atomic_uint saved_schedule = SCHEDULE_DEFAULT_MINUTE;
+static atomic_ulong pending_schedule_post;
+static atomic_ulong confirmed_schedule_post;
 static int wifi_retry_count;
-static unsigned long message_id = 1;
-static char latest_ai_reply[AI_REPLY_BUFFER_SIZE] =
-    "ESP32 已上线，等待 AI 指令";
+static atomic_ulong message_id = 1;
+static struct {
+    char id[AI_ID_MAX_LENGTH + 1];
+    char date[11];
+    char prompt[640];
+} active_analysis;
 
 static void copy_utf8_truncated(
     char *destination,
@@ -157,14 +209,7 @@ static void publish_property_set_reply(
 
 static void publish_ai_state(const char *reply, bool command_active)
 {
-    copy_utf8_truncated(
-        latest_ai_reply,
-        sizeof(latest_ai_reply),
-        reply
-    );
-
-    if (!mqtt_connected || mqtt_client == NULL) {
-        FEEDER_LOGW(ONENET, "暂存 AI 状态 | MQTT 未连接");
+    if (mqtt_client == NULL) {
         return;
     }
 
@@ -193,10 +238,11 @@ static void publish_ai_state(const char *reply, bool command_active)
     }
 
     char id_buffer[24];
-    snprintf(id_buffer, sizeof(id_buffer), "%lu", message_id++);
+    snprintf(id_buffer, sizeof(id_buffer), "%lu",
+             atomic_fetch_add_explicit(&message_id, 1, memory_order_relaxed));
     cJSON_AddStringToObject(root, "id", id_buffer);
     cJSON_AddStringToObject(root, "version", "1.0");
-    cJSON_AddStringToObject(reply_property, "value", latest_ai_reply);
+    cJSON_AddStringToObject(reply_property, "value", reply);
     cJSON_AddBoolToObject(command_property, "value", command_active);
     cJSON_AddItemToObject(params, "ai_reply", reply_property);
     cJSON_AddItemToObject(params, "ai_cmd", command_property);
@@ -204,13 +250,14 @@ static void publish_ai_state(const char *reply, bool command_active)
 
     char *payload = cJSON_PrintUnformatted(root);
     if (payload != NULL) {
-        int result = esp_mqtt_client_publish(
+        int result = esp_mqtt_client_enqueue(
             mqtt_client,
             topic,
             payload,
             0,
             1,
-            0
+            0,
+            true
         );
         if (result >= 0) {
             FEEDER_LOGI(ONENET, "上报 AI 状态 | msg_id=%d, 分析中=%d",
@@ -250,7 +297,7 @@ static esp_err_t http_event_handler(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-static char *create_deepseek_request(void)
+static char *create_deepseek_request(const char *prompt)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *messages = cJSON_CreateArray();
@@ -275,10 +322,12 @@ static char *create_deepseek_request(void)
     cJSON_AddStringToObject(
         system_message,
         "content",
-        "你是宠物智能喂食器助手，只返回简短中文结果。"
+        "用两三句简短中文解读今日设备记录，只依据给定数据。"
+        "出粮回执表示舵机动作，红外次数表示检测事件。"
+        "不要推断实际摄入、克数、余粮量、时间趋势或宠物健康。"
     );
     cJSON_AddStringToObject(user_message, "role", "user");
-    cJSON_AddStringToObject(user_message, "content", AI_TEST_PROMPT);
+    cJSON_AddStringToObject(user_message, "content", prompt);
     cJSON_AddItemToArray(messages, system_message);
     cJSON_AddItemToArray(messages, user_message);
     cJSON_AddItemToObject(root, "messages", messages);
@@ -291,7 +340,7 @@ static char *create_deepseek_request(void)
     return request_body;
 }
 
-static esp_err_t call_deepseek(char *reply, size_t reply_size)
+static esp_err_t call_deepseek(const char *prompt, char *reply, size_t reply_size)
 {
     if (strcmp(DEEPSEEK_API_KEY, "YOUR_DEEPSEEK_API_KEY") == 0 ||
         strlen(DEEPSEEK_API_KEY) < 10) {
@@ -303,7 +352,7 @@ static esp_err_t call_deepseek(char *reply, size_t reply_size)
         return ESP_ERR_INVALID_STATE;
     }
 
-    char *request_body = create_deepseek_request();
+    char *request_body = create_deepseek_request(prompt);
     char *response_data = calloc(1, HTTP_RESPONSE_BUFFER_SIZE);
     if (request_body == NULL || response_data == NULL) {
         free(request_body);
@@ -403,13 +452,22 @@ static esp_err_t call_deepseek(char *reply, size_t reply_size)
     return result;
 }
 
-static void deepseek_task(void *argument)
+static void publish_daily_analysis(const char *state, const char *text)
 {
     char reply[AI_REPLY_BUFFER_SIZE];
+    snprintf(reply, sizeof(reply), "%s|%s|%s|%s",
+             active_analysis.id, active_analysis.date, state, text);
+    publish_ai_state(reply, strcmp(state, "running") == 0);
+}
+
+static void deepseek_task(void *argument)
+{
+    (void)argument;
+    char reply[AI_TEXT_BUFFER_SIZE] = "";
     esp_err_t result = ESP_FAIL;
 
     for (int attempt = 1; attempt <= DEEPSEEK_MAX_RETRIES; attempt++) {
-        result = call_deepseek(reply, sizeof(reply));
+        result = call_deepseek(active_analysis.prompt, reply, sizeof(reply));
         if (result == ESP_OK) {
             break;
         }
@@ -426,9 +484,556 @@ static void deepseek_task(void *argument)
         }
     }
 
-    publish_ai_state(reply, false);
+    if (result == ESP_OK && reply[0] != '\0') {
+        publish_daily_analysis("ok", reply);
+    } else {
+        publish_daily_analysis("error", "AI 分析失败，请查看设备串口或稍后重试。");
+    }
     xSemaphoreGive(ai_task_gate);
     vTaskDelete(NULL);
+}
+
+static void publish_feed_receipt(const char *feed_id, bool ok)
+{
+    const char topic[] = "$sys/" ONENET_PRODUCT_ID "/" ONENET_DEVICE_NAME
+                         "/thing/property/post";
+    char payload[224];
+    unsigned long post_id = atomic_fetch_add_explicit(
+        &message_id, 1, memory_order_relaxed
+    );
+
+    // The validated feed ID contains no characters that require JSON escaping.
+    int length = snprintf(
+        payload,
+        sizeof(payload),
+        "{\"id\":\"%lu\",\"version\":\"1.0\",\"params\":{\"aif_result\":{"
+        "\"value\":\"{\\\"id\\\":\\\"%s\\\",\\\"ok\\\":%s,\\\"mode\\\":\\\"servo\\\"}\"}}}",
+        post_id,
+        feed_id,
+        ok ? "true" : "false"
+    );
+    if (length < 0 || (size_t)length >= sizeof(payload) ||
+        esp_mqtt_client_enqueue(mqtt_client, topic, payload, length, 1, 0, true) < 0) {
+        FEEDER_LOGE(FEED, "出粮回执上报失败 | id=%s", feed_id);
+    }
+}
+
+static void feed_task(void *argument)
+{
+    (void)argument;
+    bool ok = feeder_hardware_dispense_once() == ESP_OK;
+    memcpy(recent_feeds[next_feed_slot].id, active_feed_id,
+           sizeof(active_feed_id));
+    recent_feeds[next_feed_slot].ok = ok;
+    next_feed_slot = (next_feed_slot + 1) % RECENT_FEED_COUNT;
+    publish_feed_receipt(active_feed_id, ok);
+    xSemaphoreGive(feed_task_gate);
+    vTaskDelete(NULL);
+}
+
+static void handle_feed_command(const char *request_id, cJSON *command)
+{
+    if (cJSON_IsObject(command)) {
+        command = cJSON_GetObjectItemCaseSensitive(command, "value");
+    }
+    const char *feed_id = cJSON_GetStringValue(command);
+    const char id_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t length = feed_id == NULL ? 0 : strlen(feed_id);
+    if (length == 0 || length > FEED_ID_MAX_LENGTH ||
+        strspn(feed_id, id_chars) != length) {
+        FEEDER_LOGW(FEED, "拒绝立即出粮指令 | 请求 ID 无效");
+        publish_property_set_reply(request_id, 400, "invalid feed id");
+        return;
+    }
+
+    if (feed_task_gate == NULL) {
+        publish_property_set_reply(request_id, 503, "feed unavailable");
+        return;
+    }
+    if (xSemaphoreTake(feed_task_gate, 0) != pdTRUE) {
+        publish_property_set_reply(request_id, 409, "feed busy");
+        return;
+    }
+
+    for (size_t i = 0; i < RECENT_FEED_COUNT; i++) {
+        if (strcmp(recent_feeds[i].id, feed_id) == 0) {
+            publish_property_set_reply(request_id, 200, "feed already processed");
+            publish_feed_receipt(feed_id, recent_feeds[i].ok);
+            xSemaphoreGive(feed_task_gate);
+            return;
+        }
+    }
+
+    memcpy(active_feed_id, feed_id, length + 1);
+    FEEDER_LOGI(FEED, "收到立即出粮指令 | id=%s", feed_id);
+    if (xTaskCreate(feed_task, "feed_task", 4096, NULL, 4, NULL) != pdPASS) {
+        xSemaphoreGive(feed_task_gate);
+        publish_property_set_reply(request_id, 500, "feed task failed");
+        return;
+    }
+    publish_property_set_reply(request_id, 200, "feed accepted");
+}
+
+static bool publish_feeder_properties(const char *params)
+{
+    const char topic[] = "$sys/" ONENET_PRODUCT_ID "/" ONENET_DEVICE_NAME
+                         "/thing/property/post";
+    char payload[200];
+    unsigned long post_id = atomic_fetch_add_explicit(
+        &message_id, 1, memory_order_relaxed
+    );
+    int length = snprintf(payload, sizeof(payload),
+                          "{\"id\":\"%lu\",\"version\":\"1.0\",\"params\":%s}",
+                          post_id, params);
+    if (length < 0 || (size_t)length >= sizeof(payload) ||
+        esp_mqtt_client_enqueue(mqtt_client, topic, payload, length, 1, 0, false) < 0) {
+        FEEDER_LOGW(ONENET, "喂食器属性上报入队失败");
+        return false;
+    }
+    return true;
+}
+
+static uint32_t rtc_day_key(const ds1302_datetime_t *time)
+{
+    return (2000U + time->year) * 10000U + time->month * 100U + time->day;
+}
+
+#if FEEDER_ENABLE_IR_SENSOR
+static void infrared_report_task(void *argument)
+{
+    (void)argument;
+    nvs_handle_t storage;
+    bool storage_ready = nvs_open("feeder", NVS_READWRITE, &storage) == ESP_OK;
+    uint64_t stored = 0;
+    if (storage_ready) {
+        esp_err_t err = nvs_get_u64(storage, "ir_daily", &stored);
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+            FEEDER_LOGW(IR, "读取已保存的红外次数失败 | %s", esp_err_to_name(err));
+        }
+    } else {
+        FEEDER_LOGW(IR, "无法打开红外计数存储");
+    }
+    uint32_t day = stored >> 32;
+    uint32_t count = (uint32_t)stored;
+    uint32_t previous_raw = 0;
+    unsigned reported_connection = 0;
+    uint64_t reported = UINT64_MAX;
+    TickType_t last_report = 0;
+
+    while (true) {
+        feeder_hardware_snapshot_t snapshot;
+        if (feeder_hardware_get_snapshot(&snapshot) == ESP_OK && snapshot.rtc_valid) {
+            uint32_t today = rtc_day_key(&snapshot.time);
+            uint32_t delta = snapshot.feeding_event_count - previous_raw;
+            previous_raw = snapshot.feeding_event_count;
+            if (today != day) {
+                day = today;
+                count = 0;
+            }
+            count += delta;
+
+            // Keep date and count together across resets.
+            uint64_t daily = ((uint64_t)day << 32) | count;
+            if (daily != stored) {
+                stored = daily;
+                if (storage_ready) {
+                    esp_err_t err = nvs_set_u64(storage, "ir_daily", daily);
+                    if (err == ESP_OK) {
+                        err = nvs_commit(storage);
+                    }
+                    if (err != ESP_OK) {
+                        FEEDER_LOGW(IR, "保存红外次数失败 | %s", esp_err_to_name(err));
+                    }
+                }
+            }
+
+            unsigned connection = atomic_load(&mqtt_connection_count);
+            TickType_t now = xTaskGetTickCount();
+            if (mqtt_connected && (daily != reported || connection != reported_connection ||
+                now - last_report >= pdMS_TO_TICKS(IR_REPORT_REFRESH_MS))) {
+                char params[48];
+                snprintf(params, sizeof(params), "{\"aif_count\":{\"value\":%" PRIu32 "}}", count);
+                if (publish_feeder_properties(params)) {
+                    reported = daily;
+                    reported_connection = connection;
+                    last_report = now;
+                    FEEDER_LOGI(IR, "上报今日红外次数 | %" PRIu32, count);
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(IR_REPORT_POLL_MS));
+    }
+}
+#endif
+
+static void publish_schedule(void)
+{
+    unsigned minute = saved_schedule & ~SCHEDULE_ENABLED_BIT;
+    char params[96];
+    snprintf(params, sizeof(params),
+             "{\"aif_time\":{\"value\":\"%02u:%02u\"},\"aif_timer\":{\"value\":%s}}",
+             minute / 60, minute % 60,
+             (saved_schedule & SCHEDULE_ENABLED_BIT) ? "true" : "false");
+    publish_feeder_properties(params);
+}
+
+static const cJSON *schedule_value(const cJSON *property)
+{
+    return cJSON_IsObject(property)
+        ? cJSON_GetObjectItemCaseSensitive(property, "value") : property;
+}
+
+static bool parse_schedule_time(const char *time, unsigned *minute)
+{
+    if (time == NULL || strlen(time) != 5 || time[2] != ':' ||
+        strspn(time, "0123456789") != 2 ||
+        strspn(time + 3, "0123456789") != 2) {
+        return false;
+    }
+    unsigned hours = (time[0] - '0') * 10 + time[1] - '0';
+    unsigned minutes = (time[3] - '0') * 10 + time[4] - '0';
+    if (hours > 23 || minutes > 59) {
+        return false;
+    }
+    *minute = hours * 60 + minutes;
+    return true;
+}
+
+static void handle_schedule_set(const char *request_id, const cJSON *time,
+                                const cJSON *timer)
+{
+    unsigned minute = saved_schedule & ~SCHEDULE_ENABLED_BIT;
+    const cJSON *enabled = schedule_value(timer);
+    if ((time != NULL &&
+         !parse_schedule_time(cJSON_GetStringValue(schedule_value(time)), &minute)) ||
+        (timer != NULL && !cJSON_IsBool(enabled))) {
+        publish_property_set_reply(request_id, 400, "invalid schedule");
+        return;
+    }
+    bool is_enabled = timer == NULL
+        ? (saved_schedule & SCHEDULE_ENABLED_BIT) != 0 : cJSON_IsTrue(enabled);
+    uint16_t schedule = minute | (is_enabled ? SCHEDULE_ENABLED_BIT : 0);
+    nvs_handle_t storage;
+    esp_err_t err = nvs_open("feeder", NVS_READWRITE, &storage);
+    if (err == ESP_OK) {
+        err = nvs_set_u16(storage, "schedule", schedule);
+        if (err == ESP_OK) {
+            err = nvs_commit(storage);
+        }
+        nvs_close(storage);
+    }
+    if (err != ESP_OK) {
+        FEEDER_LOGE(FEED, "保存计划失败 | %s", esp_err_to_name(err));
+        publish_property_set_reply(request_id, 500, "schedule save failed");
+        return;
+    }
+    saved_schedule = schedule;
+    FEEDER_LOGI(FEED, "计划已保存 | %02u:%02u | 启用=%d",
+                minute / 60, minute % 60, is_enabled);
+    publish_property_set_reply(request_id, 200, "schedule saved");
+    publish_schedule();
+}
+
+static void load_schedule(void)
+{
+    nvs_handle_t storage;
+    if (nvs_open("feeder", NVS_READONLY, &storage) == ESP_OK) {
+        uint16_t stored;
+        if (nvs_get_u16(storage, "schedule", &stored) == ESP_OK &&
+            (stored & ~SCHEDULE_ENABLED_BIT) < 24 * 60) {
+            saved_schedule = stored;
+        }
+        nvs_close(storage);
+    }
+}
+
+static esp_err_t claim_scheduled_feed(uint64_t slot, bool *claimed)
+{
+    *claimed = false;
+    nvs_handle_t storage;
+    esp_err_t err = nvs_open("feeder", NVS_READWRITE, &storage);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint64_t last_slot = 0;
+    err = nvs_get_u64(storage, "last_auto_slot", &last_slot);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK && last_slot < slot) {
+        // Persist the claim before moving the servo so a reset cannot replay it.
+        err = nvs_set_u64(storage, "last_auto_slot", slot);
+        if (err == ESP_OK) {
+            err = nvs_commit(storage);
+        }
+        *claimed = err == ESP_OK;
+    }
+    nvs_close(storage);
+    return err;
+}
+
+typedef struct {
+    uint32_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint8_t ok;
+} scheduled_feed_record_t;
+
+typedef struct {
+    uint32_t count;
+    scheduled_feed_record_t records[SCHEDULE_RECORD_LIMIT];
+} scheduled_feed_history_t;
+
+static esp_err_t store_scheduled_history(const scheduled_feed_history_t *history)
+{
+    nvs_handle_t storage;
+    esp_err_t err = nvs_open("feeder", NVS_READWRITE, &storage);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(storage, "auto_history", history, sizeof(*history));
+        if (err == ESP_OK) {
+            err = nvs_commit(storage);
+        }
+        nvs_close(storage);
+    }
+    return err;
+}
+
+static void load_scheduled_history(scheduled_feed_history_t *history)
+{
+    nvs_handle_t storage;
+    if (nvs_open("feeder", NVS_READONLY, &storage) != ESP_OK) {
+        return;
+    }
+    size_t size = sizeof(*history);
+    esp_err_t err = nvs_get_blob(storage, "auto_history", history, &size);
+    nvs_close(storage);
+    if (err != ESP_OK || size != sizeof(*history) ||
+        history->count > SCHEDULE_RECORD_LIMIT) {
+        memset(history, 0, sizeof(*history));
+    }
+}
+
+static void record_scheduled_feed(scheduled_feed_history_t *history,
+                                  const ds1302_datetime_t *time, bool ok)
+{
+    if (history->count == SCHEDULE_RECORD_LIMIT) {
+        FEEDER_LOGE(FEED, "定时出粮待上报记录已满");
+        return;
+    }
+    history->records[history->count++] = (scheduled_feed_record_t) {
+        .day = rtc_day_key(time), .hour = time->hour, .minute = time->minute,
+        .second = time->second, .ok = ok,
+    };
+    esp_err_t err = store_scheduled_history(history);
+    if (err != ESP_OK) {
+        FEEDER_LOGE(FEED, "保存定时出粮结果失败 | %s", esp_err_to_name(err));
+    }
+}
+
+static void publish_scheduled_record(const scheduled_feed_record_t *record)
+{
+    const char topic[] = "$sys/" ONENET_PRODUCT_ID "/" ONENET_DEVICE_NAME
+                         "/thing/property/post";
+    unsigned long post_id = atomic_fetch_add_explicit(
+        &message_id, 1, memory_order_relaxed);
+    unsigned day = record->day;
+    char payload[256];
+    int length = snprintf(payload, sizeof(payload),
+        "{\"id\":\"%lu\",\"version\":\"1.0\",\"params\":{\"aif_result\":{"
+        "\"value\":\"{\\\"id\\\":\\\"timer-%08u-%02u%02u\\\",\\\"ok\\\":%s,"
+        "\\\"mode\\\":\\\"servo\\\",\\\"source\\\":\\\"timer\\\","
+        "\\\"at\\\":\\\"%04u-%02u-%02uT%02u:%02u:%02u" SCHEDULE_RTC_OFFSET "\\\"}\"}}}",
+        post_id, day, (unsigned)record->hour, (unsigned)record->minute,
+        record->ok ? "true" : "false",
+        day / 10000, day / 100 % 100, day % 100,
+        (unsigned)record->hour, (unsigned)record->minute, (unsigned)record->second);
+    atomic_store(&pending_schedule_post, post_id);
+    if (length < 0 || (size_t)length >= sizeof(payload) ||
+        esp_mqtt_client_enqueue(mqtt_client, topic, payload, length, 1, 0, false) < 0) {
+        atomic_store(&pending_schedule_post, 0);
+        FEEDER_LOGW(FEED, "定时出粮记录上报入队失败");
+    }
+}
+
+static void consume_schedule_post_reply(const char *data, int length)
+{
+    unsigned long pending = atomic_load(&pending_schedule_post);
+    if (pending == 0) {
+        return;
+    }
+    cJSON *root = cJSON_ParseWithLength(data, length);
+    const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "code");
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "id"));
+    char expected[16];
+    snprintf(expected, sizeof(expected), "%lu", pending);
+    if (id != NULL && strcmp(id, expected) == 0 &&
+        cJSON_IsNumber(code) && code->valueint == 200) {
+        atomic_store(&confirmed_schedule_post, pending);
+    }
+    cJSON_Delete(root);
+}
+
+static void scheduled_feed_task(void *argument)
+{
+    (void)argument;
+    uint64_t checked_slot = 0;
+    scheduled_feed_history_t history = {0};
+    load_scheduled_history(&history);
+    bool attempted_report = false;
+    TickType_t last_report = 0;
+    while (true) {
+        feeder_hardware_snapshot_t snapshot;
+        unsigned schedule = atomic_load(&saved_schedule);
+        if ((schedule & SCHEDULE_ENABLED_BIT) &&
+            feeder_hardware_get_snapshot(&snapshot) == ESP_OK &&
+            snapshot.rtc_valid &&
+            snapshot.time.hour * 60U + snapshot.time.minute ==
+                (schedule & ~SCHEDULE_ENABLED_BIT)) {
+            const ds1302_datetime_t *time = &snapshot.time;
+            uint32_t day = rtc_day_key(time);
+            uint64_t slot = (uint64_t)day * (24U * 60U) +
+                            time->hour * 60U + time->minute;
+            if (slot > checked_slot &&
+                xSemaphoreTake(feed_task_gate, 0) == pdTRUE) {
+                if (schedule == atomic_load(&saved_schedule)) {
+                    checked_slot = slot;
+                    bool claimed;
+                    esp_err_t err = claim_scheduled_feed(slot, &claimed);
+                    if (err != ESP_OK) {
+                        FEEDER_LOGE(FEED, "定时出粮未执行 | 无法保存执行记录 | %s",
+                                    esp_err_to_name(err));
+                    } else if (claimed) {
+                        FEEDER_LOGI(FEED, "触发定时出粮 | %lu %02u:%02u",
+                                    (unsigned long)day, (unsigned)time->hour,
+                                    (unsigned)time->minute);
+                        bool ok = feeder_hardware_dispense_once() == ESP_OK;
+                        record_scheduled_feed(&history, time, ok);
+                    }
+                }
+                xSemaphoreGive(feed_task_gate);
+            }
+        }
+        unsigned long pending = atomic_load(&pending_schedule_post);
+        if (history.count > 0 && pending != 0 &&
+            atomic_load(&confirmed_schedule_post) == pending) {
+            scheduled_feed_history_t remaining = {0};
+            remaining.count = history.count - 1;
+            memcpy(remaining.records, history.records + 1,
+                   remaining.count * sizeof(remaining.records[0]));
+            esp_err_t err = store_scheduled_history(&remaining);
+            if (err == ESP_OK) {
+                FEEDER_LOGI(FEED, "OneNET 已确认定时出粮记录 | timer-%08u-%02u%02u",
+                            (unsigned)history.records[0].day,
+                            (unsigned)history.records[0].hour,
+                            (unsigned)history.records[0].minute);
+                history = remaining;
+                attempted_report = false;
+            } else {
+                FEEDER_LOGW(FEED, "更新待上报记录失败 | %s", esp_err_to_name(err));
+            }
+            atomic_store(&pending_schedule_post, 0);
+        }
+        TickType_t now = xTaskGetTickCount();
+        if (history.count > 0 && mqtt_connected && (!attempted_report ||
+            now - last_report >= pdMS_TO_TICKS(SCHEDULE_REPORT_RETRY_MS))) {
+            attempted_report = true;
+            last_report = now;
+            publish_scheduled_record(&history.records[0]);
+        }
+        vTaskDelay(pdMS_TO_TICKS(SCHEDULE_POLL_MS));
+    }
+}
+
+static bool valid_analysis_count(const cJSON *value)
+{
+    return cJSON_IsNumber(value) && value->valueint >= 0 &&
+           value->valueint <= 1000000 && value->valuedouble == value->valueint;
+}
+
+static bool read_analysis_totals(const cJSON *value, int totals[2])
+{
+    if (!cJSON_IsArray(value) || cJSON_GetArraySize(value) != 2) {
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        const cJSON *count = cJSON_GetArrayItem(value, i);
+        if (!valid_analysis_count(count)) {
+            return false;
+        }
+        totals[i] = count->valueint;
+    }
+    return true;
+}
+
+static void handle_daily_analysis(const char *request_id, const cJSON *property)
+{
+    const char *data = cJSON_GetStringValue(schedule_value(property));
+    if (data == NULL || strlen(data) > AI_INPUT_MAX_LENGTH) {
+        publish_property_set_reply(request_id, 400, "invalid report");
+        return;
+    }
+
+    cJSON *root = cJSON_ParseWithOpts(data, NULL, true);
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "id"));
+    const char *date = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "date"));
+    const cJSON *ir = cJSON_GetObjectItemCaseSensitive(root, "ir");
+    int manual[2], timer[2];
+    const char digits[] = "0123456789";
+    if (id == NULL || strlen(id) > AI_ID_MAX_LENGTH ||
+        strncmp(id, "ai-", 3) != 0 || id[3] == '\0' ||
+        strspn(id, "0123456789abcdefghijklmnopqrstuvwxyz-") != strlen(id) ||
+        date == NULL || strlen(date) != 10 || date[4] != '-' || date[7] != '-' ||
+        strspn(date, digits) != 4 || strspn(date + 5, digits) != 2 ||
+        strspn(date + 8, digits) != 2 ||
+        !read_analysis_totals(cJSON_GetObjectItemCaseSensitive(root, "m"), manual) ||
+        !read_analysis_totals(cJSON_GetObjectItemCaseSensitive(root, "t"), timer) ||
+        (!cJSON_IsNull(ir) && !valid_analysis_count(ir))) {
+        cJSON_Delete(root);
+        publish_property_set_reply(request_id, 400, "invalid report");
+        return;
+    }
+
+    if (xSemaphoreTake(ai_task_gate, 0) != pdTRUE) {
+        cJSON_Delete(root);
+        publish_property_set_reply(request_id, 409, "analysis busy");
+        return;
+    }
+
+    strlcpy(active_analysis.id, id, sizeof(active_analysis.id));
+    strlcpy(active_analysis.date, date, sizeof(active_analysis.date));
+    char infrared[32] = "暂无读数";
+    if (cJSON_IsNumber(ir)) {
+        snprintf(infrared, sizeof(infrared), "%d 次", ir->valueint);
+    }
+    const cJSON *last = cJSON_GetObjectItemCaseSensitive(root, "last");
+    const char *last_time = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(last, "time"));
+    const cJSON *last_timer = cJSON_GetObjectItemCaseSensitive(last, "timer");
+    const cJSON *last_ok = cJSON_GetObjectItemCaseSensitive(last, "ok");
+    char latest[80] = "今日暂无出粮回执";
+    unsigned minute;
+    if (parse_schedule_time(last_time, &minute) &&
+        cJSON_IsBool(last_timer) && cJSON_IsBool(last_ok)) {
+        snprintf(latest, sizeof(latest), "%02u:%02u %s%s", minute / 60, minute % 60,
+                 cJSON_IsTrue(last_timer) ? "定时出粮" : "手动出粮",
+                 cJSON_IsTrue(last_ok) ? "动作完成" : "动作失败");
+    }
+    snprintf(active_analysis.prompt, sizeof(active_analysis.prompt),
+             "日期 %s。手动出粮动作完成 %d 次，失败 %d 次。"
+             "定时出粮动作完成 %d 次，失败 %d 次。红外检测 %s。最近出粮记录 %s。"
+             "称重未接入。",
+             active_analysis.date, manual[0], manual[1], timer[0], timer[1], infrared, latest);
+    cJSON_Delete(root);
+
+    publish_daily_analysis("running", "");
+    if (xTaskCreate(deepseek_task, "deepseek_task", 12288, NULL, 5, NULL) != pdPASS) {
+        publish_daily_analysis("error", "无法启动 AI 分析任务。");
+        xSemaphoreGive(ai_task_gate);
+        publish_property_set_reply(request_id, 500, "analysis task failed");
+    } else {
+        publish_property_set_reply(request_id, 200, "analysis accepted");
+    }
 }
 
 static void handle_property_set(
@@ -451,50 +1056,26 @@ static void handle_property_set(
     }
 
     cJSON *params = cJSON_GetObjectItem(root, "params");
-    cJSON *command = cJSON_GetObjectItem(params, "ai_cmd");
-    if (cJSON_IsObject(command)) {
-        command = cJSON_GetObjectItem(command, "value");
+    const cJSON *time = cJSON_GetObjectItemCaseSensitive(params, "aif_time");
+    const cJSON *timer = cJSON_GetObjectItemCaseSensitive(params, "aif_timer");
+    if (time != NULL || timer != NULL) {
+        handle_schedule_set(request_id, time, timer);
+        cJSON_Delete(root);
+        return;
     }
-
-    bool should_analyze = cJSON_IsTrue(command) ||
-                          (cJSON_IsNumber(command) &&
-                           command->valueint == 1) ||
-                          (cJSON_IsString(command) &&
-                           command->valuestring != NULL &&
-                           (strcmp(command->valuestring, "1") == 0 ||
-                            strcmp(command->valuestring, "true") == 0));
-
-    if (!should_analyze) {
-        publish_property_set_reply(request_id, 0, "success");
+    cJSON *feed = cJSON_GetObjectItemCaseSensitive(params, "aif_feed");
+    if (feed != NULL) {
+        handle_feed_command(request_id, feed);
         cJSON_Delete(root);
         return;
     }
 
-    if (xSemaphoreTake(ai_task_gate, 0) != pdTRUE) {
-        FEEDER_LOGW(DEEPSEEK, "分析任务忙 | 已有请求正在执行");
-        publish_property_set_reply(request_id, 0, "already running");
-        cJSON_Delete(root);
-        return;
-    }
-
-    publish_ai_state("分析中...", true);
-    BaseType_t task_result = xTaskCreate(
-        deepseek_task,
-        "deepseek_task",
-        12288,
-        NULL,
-        5,
-        NULL
-    );
-
-    if (task_result != pdPASS) {
-        xSemaphoreGive(ai_task_gate);
-        publish_ai_state("无法创建 DeepSeek 分析任务", false);
-        publish_property_set_reply(request_id, 500, "task create failed");
+    const cJSON *analysis = cJSON_GetObjectItemCaseSensitive(params, "aif_ai_input");
+    if (analysis != NULL) {
+        handle_daily_analysis(request_id, analysis);
     } else {
-        publish_property_set_reply(request_id, 0, "success");
+        publish_property_set_reply(request_id, 400, "unsupported property");
     }
-
     cJSON_Delete(root);
 }
 
@@ -607,6 +1188,7 @@ static void mqtt_event_handler(
 
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED: {
+            atomic_fetch_add_explicit(&mqtt_connection_count, 1, memory_order_relaxed);
             mqtt_connected = true;
             FEEDER_LOGI(ONENET, "MQTT 已连接");
 
@@ -637,7 +1219,7 @@ static void mqtt_event_handler(
                 property_set_topic,
                 0
             );
-            publish_ai_state(latest_ai_reply, false);
+            publish_schedule();
             break;
         }
 
@@ -660,6 +1242,11 @@ static void mqtt_event_handler(
                 FEEDER_LOGI(ONENET, "收到属性设置指令");
                 handle_property_set(event->data, event->data_len);
             } else {
+                const char post_reply_topic[] = "$sys/" ONENET_PRODUCT_ID "/"
+                    ONENET_DEVICE_NAME "/thing/property/post/reply";
+                if (topic_equals(event, post_reply_topic)) {
+                    consume_schedule_post_reply(event->data, event->data_len);
+                }
                 FEEDER_LOGI(
                     ONENET,
                     "收到 MQTT 消息 | topic=%.*s, data=%.*s",
@@ -734,6 +1321,25 @@ void app_main(void)
         );
     }
 
+#if FEEDER_ENABLE_IR_SENSOR
+    if (hardware_result == ESP_OK &&
+        xTaskCreate(infrared_report_task, "infrared_report", 4096, NULL, 4, NULL) != pdPASS) {
+        FEEDER_LOGE(IR, "无法启动红外上报任务");
+    }
+#endif
+
+    load_schedule();
+    feed_task_gate = xSemaphoreCreateBinary();
+    if (feed_task_gate != NULL) {
+        xSemaphoreGive(feed_task_gate);
+        if (xTaskCreate(scheduled_feed_task, "scheduled_feed", 4096,
+                        NULL, 4, NULL) != pdPASS) {
+            FEEDER_LOGE(FEED, "无法启动定时出粮任务");
+        }
+    } else {
+        FEEDER_LOGE(FEED, "无法创建出粮任务信号量");
+    }
+
     ai_task_gate = xSemaphoreCreateBinary();
     if (ai_task_gate == NULL) {
         FEEDER_LOGE(DEEPSEEK, "初始化失败 | 无法创建任务信号量");
@@ -747,8 +1353,24 @@ void app_main(void)
 
     mqtt_start();
 
+#if FEEDER_SIMULATE_WEIGHT
+    unsigned weight_g = 0;
+    TickType_t last_update = xTaskGetTickCount();
+    while (true) {
+        if (mqtt_connected) {
+            char params[48];
+            snprintf(params, sizeof(params), "{\"aif_weight\":{\"value\":%u}}",
+                     weight_g);
+            publish_feeder_properties(params);
+            FEEDER_LOGI(ONENET, "模拟余粮 | %u g", weight_g);
+        }
+        weight_g = weight_g < WEIGHT_TEST_MAX_G ? weight_g + WEIGHT_TEST_STEP_G : 0;
+        vTaskDelayUntil(&last_update, pdMS_TO_TICKS(WEIGHT_TEST_INTERVAL_MS));
+    }
+#else
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(60000));
     }
+#endif
 }
 #endif

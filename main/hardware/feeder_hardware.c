@@ -63,7 +63,7 @@ static void snapshot_unlock(void)
     }
 }
 
-#if FEEDER_ENABLE_DS1302 && FEEDER_DS1302_SET_BUILD_TIME_ON_BOOT
+#if FEEDER_ENABLE_DS1302 && FEEDER_DS1302_SEED_IF_INVALID
 static esp_err_t seed_ds1302_from_build_time(void)
 {
     static const char *const months[] = {
@@ -123,6 +123,18 @@ static void update_oled(void)
         return;
     }
 
+    if (!oled_display.device) {
+        return;
+    }
+#if FEEDER_PERIPHERALS_ONLY
+    if (snapshot.rtc_valid) {
+        snprintf(line, sizeof(line), "%02u:%02u:%02u", snapshot.time.hour,
+                 snapshot.time.minute, snapshot.time.second);
+    } else {
+        snprintf(line, sizeof(line), "--:--:--");
+    }
+    oled_ssd1306_write_text(&oled_display, 2, 0, line);
+#else
     oled_ssd1306_clear(&oled_display);
     oled_ssd1306_write_text(&oled_display, 0, 0, "AI FEEDER");
 
@@ -154,6 +166,7 @@ static void update_oled(void)
         snprintf(line, sizeof(line), "TIME:--:--:--");
     }
     oled_ssd1306_write_text(&oled_display, 6, 0, line);
+#endif
 }
 #endif
 
@@ -186,8 +199,11 @@ static void read_hardware_once(void)
     }
     snapshot_unlock();
 
-    if (rtc_result == ESP_OK) {
-        FEEDER_LOGI(
+    static unsigned rtc_samples;
+    if (++rtc_samples >= 3) {
+        rtc_samples = 0;
+        if (rtc_result == ESP_OK) {
+            FEEDER_LOGI(
             DS1302,
             "读取时间 | 20%02u-%02u-%02u %02u:%02u:%02u",
             time.year,
@@ -197,8 +213,9 @@ static void read_hardware_once(void)
             time.minute,
             time.second
         );
-    } else {
-        FEEDER_LOGW(DS1302, "读取时间失败 | %s", esp_err_to_name(rtc_result));
+        } else {
+            FEEDER_LOGW(DS1302, "读取时间失败 | %s", esp_err_to_name(rtc_result));
+        }
     }
 #endif
 
@@ -212,6 +229,7 @@ static void hardware_test_task(void *argument)
     (void)argument;
     TickType_t last_report_tick = xTaskGetTickCount();
 #if FEEDER_ENABLE_SERVO && FEEDER_SERVO_AUTO_TEST
+    TickType_t last_servo_tick = last_report_tick;
     size_t next_servo_test_angle = 1;
     const size_t servo_test_angle_count =
         sizeof(servo_test_angles) / sizeof(servo_test_angles[0]);
@@ -254,22 +272,24 @@ static void hardware_test_task(void *argument)
             pdMS_TO_TICKS(FEEDER_HARDWARE_REPORT_MS)) {
             last_report_tick = now;
             read_hardware_once();
+        }
 
 #if FEEDER_ENABLE_SERVO && FEEDER_SERVO_AUTO_TEST
-            if (feeder_servo.initialized) {
-                float angle = servo_test_angles[next_servo_test_angle];
-                esp_err_t result = servo_set_angle(&feeder_servo, angle);
-                if (result == ESP_OK) {
-                    log_servo_target("转角测试");
-                    next_servo_test_angle =
-                        (next_servo_test_angle + 1) % servo_test_angle_count;
-                } else {
-                    FEEDER_LOGW(SERVO, "转角测试失败 | 目标=%.0f°, %s",
-                                angle, esp_err_to_name(result));
-                }
+        if (feeder_servo.initialized && now - last_servo_tick >=
+            pdMS_TO_TICKS(FEEDER_SERVO_TEST_INTERVAL_MS)) {
+            last_servo_tick = now;
+            float angle = servo_test_angles[next_servo_test_angle];
+            esp_err_t result = servo_set_angle(&feeder_servo, angle);
+            if (result == ESP_OK) {
+                log_servo_target("转角测试");
+                next_servo_test_angle =
+                    (next_servo_test_angle + 1) % servo_test_angle_count;
+            } else {
+                FEEDER_LOGW(SERVO, "转角测试失败 | 目标=%.0f°, %s",
+                            angle, esp_err_to_name(result));
             }
-#endif
         }
+#endif
 
         vTaskDelay(pdMS_TO_TICKS(FEEDER_HARDWARE_POLL_MS));
     }
@@ -312,8 +332,10 @@ esp_err_t feeder_hardware_init(void)
         .io_gpio = FEEDER_DS1302_IO_GPIO,
     };
     esp_err_t ds1302_result = ds1302_init(&rtc_device, &ds1302_config);
-#if FEEDER_DS1302_SET_BUILD_TIME_ON_BOOT
-    if (ds1302_result == ESP_OK) {
+#if FEEDER_DS1302_SEED_IF_INVALID
+    ds1302_datetime_t retained_time;
+    if (ds1302_result == ESP_OK &&
+        ds1302_get_time(&rtc_device, &retained_time) != ESP_OK) {
         ds1302_result = seed_ds1302_from_build_time();
         if (ds1302_result == ESP_OK) {
             FEEDER_LOGI(DS1302, "开机校时并回读成功 | 编译时间=%s %s",
@@ -363,13 +385,14 @@ esp_err_t feeder_hardware_init(void)
         .scl_gpio = FEEDER_OLED_SCL_GPIO,
         .frequency_hz = FEEDER_OLED_I2C_FREQUENCY_HZ,
         .address = FEEDER_OLED_I2C_ADDRESS,
+        .fallback_address = 0x3D,
     };
     esp_err_t oled_result = oled_ssd1306_init(&oled_display, &oled_config);
     if (oled_result == ESP_OK) {
         oled_ssd1306_write_text(&oled_display, 0, 0, "AI FEEDER");
-        oled_ssd1306_write_text(&oled_display, 2, 0, "OLED READY");
-        FEEDER_LOGI(OLED, "初始化完成 | I2C 地址=0x%02X",
-                    (unsigned)FEEDER_OLED_I2C_ADDRESS);
+        oled_ssd1306_write_text(&oled_display, 2, 0, "--:--:--");
+        FEEDER_LOGI(OLED, "初始化完成 | SDA=GPIO%d, SCL=GPIO%d",
+                    FEEDER_OLED_SDA_GPIO, FEEDER_OLED_SCL_GPIO);
     } else {
         FEEDER_LOGE(OLED, "初始化失败 | %s", esp_err_to_name(oled_result));
         if (first_error == ESP_OK) {
