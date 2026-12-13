@@ -35,6 +35,10 @@ function isRecentWeightSample(property, now = Date.now()) {
   return timestamp !== null && timestamp <= now && now - timestamp <= WEIGHT_MAX_AGE_MS
 }
 
+function readRecentWeightGrams(property, now = Date.now()) {
+  return isRecentWeightSample(property, now) ? readNumber(property.value) : null
+}
+
 function readTimer(value) {
   if (value === true || value === 1 || value === '1' || value === 'true') {
     return true
@@ -216,5 +220,5 @@ function formatFeederAnalysis(reply) {
 
 module.exports = {
   FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp, readDailyAnalysis,
-  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis, isRecentWeightSample
+  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis, readRecentWeightGrams
 }

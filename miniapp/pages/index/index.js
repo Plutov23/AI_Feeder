@@ -1,7 +1,7 @@
 const config = require('../../config')
 const {
   FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp,
-  readDailyAnalysis, summarizeFeedHistory, summarizeWeightHistory, isRecentWeightSample
+  readDailyAnalysis, summarizeFeedHistory, summarizeWeightHistory, readRecentWeightGrams
 } = require('../../utils/feeder-properties')
 
 const POLLING_INTERVAL_MS = 5000
@@ -292,9 +292,9 @@ Page({
         )
         const reply = readDailyAnalysis(replyProperty?.value)
         const reportedAt = reportTimestamp(replyProperty?.time)
-        const feederData = readFeederProperties(properties.filter(property =>
-          property?.identifier !== WEIGHT_PROPERTY || isRecentWeightSample(property)
-        ))
+        const weight = readRecentWeightGrams(this.findProperty(properties, WEIGHT_PROPERTY))
+        const feederData = readFeederProperties(weight === null
+          ? properties.filter(property => property?.identifier !== WEIGHT_PROPERTY) : properties)
         this.infraredCountAt = reportTimestamp(this.findProperty(properties, FEEDER_PROPERTIES.count)?.time)
         this.latestFeedProperty = this.findProperty(properties, FEEDER_PROPERTIES.result)
         if (this.pendingFeedId && feederData.feedReceipt?.id === this.pendingFeedId) {
@@ -452,6 +452,27 @@ Page({
     }
   },
 
+  fetchLatestWeightGrams() {
+    return new Promise(resolve => {
+      wx.request({
+        url: config.onenet.apiBaseUrl + '/thingmodel/query-device-property?' +
+          this.deviceQuery() + '&identifier=' + WEIGHT_PROPERTY,
+        method: 'GET',
+        header: { Authorization: config.onenet.authorization },
+        timeout: 5000,
+        success: res => {
+          const properties = res.data?.data
+          if (res.statusCode !== 200 || res.data?.code !== 0 || !Array.isArray(properties)) {
+            resolve(null)
+            return
+          }
+          resolve(readRecentWeightGrams(this.findProperty(properties, WEIGHT_PROPERTY)))
+        },
+        fail: () => resolve(null)
+      })
+    })
+  },
+
   async analyzeWithDeepSeek() {
     const { dailyFeedSummary, feedHistoryError, deviceStatus, feederData } = this.data
     if (this.pendingAnalysisId || deviceStatus !== '1') return
@@ -475,7 +496,7 @@ Page({
     }
 
     this.pendingAnalysisId = id
-    this.setData({ isAnalyzing: true, analysisStatus: '正在发送今日记录' })
+    this.setData({ isAnalyzing: true, analysisStatus: '正在读取最新余粮' })
     const finish = status => {
       if (this.unloaded || this.pendingAnalysisId !== id) return
       const update = {}
@@ -485,6 +506,9 @@ Page({
     this.analysisTimeout = setTimeout(() => finish('等待 AI 返回超时'), ANALYSIS_TIMEOUT_MS)
 
     try {
+      payload.weight_g = await this.fetchLatestWeightGrams()
+      if (this.unloaded || this.pendingAnalysisId !== id) return
+      this.setData({ analysisStatus: '正在发送今日记录' })
       const reply = await this.setDeviceProperties({
         [FEEDER_PROPERTIES.aiInput]: JSON.stringify(payload)
       })

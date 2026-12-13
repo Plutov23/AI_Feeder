@@ -96,6 +96,7 @@ void app_main(void)
 #define AI_REPLY_BUFFER_SIZE 513
 #define AI_INPUT_MAX_LENGTH 256
 #define AI_TEXT_BUFFER_SIZE 448
+#define AI_WEIGHT_NOTE_SIZE 64
 #define AI_ID_MAX_LENGTH 32
 #define DEEPSEEK_MAX_RETRIES 3
 #define DEEPSEEK_RETRY_DELAY_MS 3000
@@ -141,6 +142,7 @@ static struct {
     char id[AI_ID_MAX_LENGTH + 1];
     char date[11];
     char prompt[640];
+    char weight_note[AI_WEIGHT_NOTE_SIZE];
 } active_analysis;
 
 static void copy_utf8_truncated(
@@ -328,6 +330,8 @@ static char *create_deepseek_request(const char *prompt)
         "出粮回执只表示舵机动作，红外次数只表示检测事件，不能判断宠物吃了多少。"
         "第二行以「照护建议：」开头，给一两项主人现在能做的事。"
         "有动作失败时优先建议检查出粮口或粮仓；否则可建议直接查看食盆，观察宠物实际进食。"
+        "HX711 当前余粮仅为单次实测，使用它给出查看余粮的建议，不能推算摄入量、出粮量或食欲。"
+        "余粮缺少读数时不猜测。界面单独展示余粮状态，无需重复其数值。"
         "缺少读数时明确说缺少数据。观察到持续食欲异常时可建议咨询兽医。"
         "不要推断宠物健康、给出诊断、药物、剂量或具体喂食量。"
     );
@@ -468,7 +472,7 @@ static void publish_daily_analysis(const char *state, const char *text)
 static void deepseek_task(void *argument)
 {
     (void)argument;
-    char reply[AI_TEXT_BUFFER_SIZE] = "";
+    char reply[AI_TEXT_BUFFER_SIZE - AI_WEIGHT_NOTE_SIZE] = "";
     esp_err_t result = ESP_FAIL;
 
     for (int attempt = 1; attempt <= DEEPSEEK_MAX_RETRIES; attempt++) {
@@ -490,7 +494,9 @@ static void deepseek_task(void *argument)
     }
 
     if (result == ESP_OK && reply[0] != '\0') {
-        publish_daily_analysis("ok", reply);
+        char analysis[AI_TEXT_BUFFER_SIZE];
+        snprintf(analysis, sizeof(analysis), "%s\n%s", active_analysis.weight_note, reply);
+        publish_daily_analysis("ok", analysis);
     } else {
         publish_daily_analysis("error", "AI 分析失败，请查看设备串口或稍后重试。");
     }
@@ -1024,11 +1030,21 @@ static void handle_daily_analysis(const char *request_id, const cJSON *property)
                  cJSON_IsTrue(last_timer) ? "定时出粮" : "手动出粮",
                  cJSON_IsTrue(last_ok) ? "动作完成" : "动作失败");
     }
+    const cJSON *weight = cJSON_GetObjectItemCaseSensitive(root, "weight_g");
+    if (cJSON_IsNumber(weight) && weight->valuedouble >= 0 &&
+        weight->valuedouble <= 1000000) {
+        snprintf(active_analysis.weight_note, sizeof(active_analysis.weight_note),
+                 "当前余粮：%.1f g（HX711 实测）", weight->valuedouble);
+    } else {
+        strlcpy(active_analysis.weight_note, "暂未获取余粮读数。",
+                sizeof(active_analysis.weight_note));
+    }
     snprintf(active_analysis.prompt, sizeof(active_analysis.prompt),
              "日期 %s。手动出粮动作完成 %d 次，失败 %d 次。"
              "定时出粮动作完成 %d 次，失败 %d 次。红外检测 %s。最近出粮记录 %s。"
-             "本次报告未提供称重读数。",
-             active_analysis.date, manual[0], manual[1], timer[0], timer[1], infrared, latest);
+             "%s",
+             active_analysis.date, manual[0], manual[1], timer[0], timer[1],
+             infrared, latest, active_analysis.weight_note);
     cJSON_Delete(root);
 
     publish_daily_analysis("running", "");
