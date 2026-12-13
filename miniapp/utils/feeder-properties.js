@@ -1,4 +1,5 @@
 const WEIGHT_PROPERTY = 'aif_weight'
+const WEIGHT_MAX_AGE_MS = 15000
 const FEEDER_PROPERTIES = Object.freeze({
   weight: WEIGHT_PROPERTY,
   count: 'aif_count',
@@ -27,6 +28,11 @@ function reportTimestamp(value) {
   const timestamp = /^\d+$/.test(String(value)) ? Number(value) : Date.parse(value)
   return Number.isFinite(timestamp) && timestamp > 0 &&
     Number.isFinite(new Date(timestamp).getTime()) ? timestamp : null
+}
+
+function isRecentWeightSample(property, now = Date.now()) {
+  const timestamp = reportTimestamp(property?.time)
+  return timestamp !== null && timestamp <= now && now - timestamp <= WEIGHT_MAX_AGE_MS
 }
 
 function readTimer(value) {
@@ -210,5 +216,5 @@ function formatFeederAnalysis(reply) {
 
 module.exports = {
   FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp, readDailyAnalysis,
-  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis
+  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis, isRecentWeightSample
 }

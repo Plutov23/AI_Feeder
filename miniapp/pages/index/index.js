@@ -1,7 +1,7 @@
 const config = require('../../config')
 const {
   FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp,
-  readDailyAnalysis, summarizeFeedHistory, summarizeWeightHistory
+  readDailyAnalysis, summarizeFeedHistory, summarizeWeightHistory, isRecentWeightSample
 } = require('../../utils/feeder-properties')
 
 const POLLING_INTERVAL_MS = 5000
@@ -10,7 +10,7 @@ const FEED_TIMEOUT_MS = 18000
 const FEED_HISTORY_REFRESH_MS = 30000
 const FEED_HISTORY_DISPLAY_LIMIT = 20
 const FEED_HISTORY_PAGE_SIZE = 100
-const WEIGHT_SENSOR_ENABLED = false
+const WEIGHT_HISTORY_ENABLED = false
 const WEIGHT_HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000
 const WEIGHT_HISTORY_REFRESH_MS = 60000
 const DEVICE_STATUS_TEXT = {
@@ -28,7 +28,7 @@ function localDate(date = new Date()) {
 Page({
   data: {
     activeTab: 'data',
-    weightSensorEnabled: WEIGHT_SENSOR_ENABLED,
+    weightHistoryEnabled: WEIGHT_HISTORY_ENABLED,
     legacyFoodTrend: '',
     lastEatingTime: '--:--',
     feederData: readFeederProperties([]),
@@ -191,7 +191,7 @@ Page({
   },
 
   fetchWeightHistory() {
-    if (!WEIGHT_SENSOR_ENABLED || this.unloaded || this.weightHistoryPending ||
+    if (!WEIGHT_HISTORY_ENABLED || this.unloaded || this.weightHistoryPending ||
         !this.data.feederData.hasWeight) return
     const now = Date.now()
     if (this.lastWeightQuery && now - this.lastWeightQuery < WEIGHT_HISTORY_REFRESH_MS) return
@@ -292,7 +292,9 @@ Page({
         )
         const reply = readDailyAnalysis(replyProperty?.value)
         const reportedAt = reportTimestamp(replyProperty?.time)
-        const feederData = readFeederProperties(properties)
+        const feederData = readFeederProperties(properties.filter(property =>
+          property?.identifier !== WEIGHT_PROPERTY || isRecentWeightSample(property)
+        ))
         this.infraredCountAt = reportTimestamp(this.findProperty(properties, FEEDER_PROPERTIES.count)?.time)
         this.latestFeedProperty = this.findProperty(properties, FEEDER_PROPERTIES.result)
         if (this.pendingFeedId && feederData.feedReceipt?.id === this.pendingFeedId) {

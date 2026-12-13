@@ -8,7 +8,7 @@
  * Hardware switches are disabled until the corresponding module is connected.
  * Enable one module at a time while bringing up the board.
  */
-#define FEEDER_ENABLE_HX711 0
+#define FEEDER_ENABLE_HX711 1
 #define FEEDER_ENABLE_DS1302 1
 #define FEEDER_ENABLE_IR_SENSOR 1
 #define FEEDER_ENABLE_OLED 1
@@ -30,7 +30,8 @@
 /* HX711: provisional pins and calibration values. */
 #define FEEDER_HX711_DOUT_GPIO GPIO_NUM_9
 #define FEEDER_HX711_SCK_GPIO GPIO_NUM_10
-#define FEEDER_HX711_TIMEOUT_MS 100
+#define FEEDER_HX711_TIMEOUT_MS 250
+#define FEEDER_HX711_POLL_MS 1000
 #define FEEDER_HX711_SAMPLE_COUNT 10
 #define FEEDER_HX711_SCALE 420.0f
 
@@ -44,6 +45,7 @@
 #define FEEDER_IR_GPIO GPIO_NUM_13
 #define FEEDER_IR_ACTIVE_LEVEL 0
 #define FEEDER_IR_DEBOUNCE_MS 80
+#define FEEDER_IR_MIN_ACTIVE_MS 2000
 
 /* SSD1306 OLED, 128x64, I2C address 0x3C. */
 #define FEEDER_OLED_I2C_PORT I2C_NUM_0

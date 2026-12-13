@@ -112,6 +112,7 @@ void app_main(void)
 #define WEIGHT_TEST_INTERVAL_MS 2000
 #define WEIGHT_TEST_STEP_G 100
 #define WEIGHT_TEST_MAX_G 1000
+#define WEIGHT_REPORT_INTERVAL_MS 5000
 
 typedef struct {
     char *data;
@@ -322,9 +323,13 @@ static char *create_deepseek_request(const char *prompt)
     cJSON_AddStringToObject(
         system_message,
         "content",
-        "用两三句简短中文解读今日设备记录，只依据给定数据。"
-        "出粮回执表示舵机动作，红外次数表示检测事件。"
-        "不要推断实际摄入、克数、余粮量、时间趋势或宠物健康。"
+        "你是宠物日常照护助手。用简短中文写两行，总共不超过110字。"
+        "第一行以「今日观察：」开头，只概括给定的设备记录，不能编造数字或趋势。"
+        "出粮回执只表示舵机动作，红外次数只表示检测事件，不能判断宠物吃了多少。"
+        "第二行以「照护建议：」开头，给一两项主人现在能做的事。"
+        "有动作失败时优先建议检查出粮口或粮仓；否则可建议直接查看食盆，观察宠物实际进食。"
+        "缺少读数时明确说缺少数据。观察到持续食欲异常时可建议咨询兽医。"
+        "不要推断宠物健康、给出诊断、药物、剂量或具体喂食量。"
     );
     cJSON_AddStringToObject(user_message, "role", "user");
     cJSON_AddStringToObject(user_message, "content", prompt);
@@ -1022,7 +1027,7 @@ static void handle_daily_analysis(const char *request_id, const cJSON *property)
     snprintf(active_analysis.prompt, sizeof(active_analysis.prompt),
              "日期 %s。手动出粮动作完成 %d 次，失败 %d 次。"
              "定时出粮动作完成 %d 次，失败 %d 次。红外检测 %s。最近出粮记录 %s。"
-             "称重未接入。",
+             "本次报告未提供称重读数。",
              active_analysis.date, manual[0], manual[1], timer[0], timer[1], infrared, latest);
     cJSON_Delete(root);
 
@@ -1366,6 +1371,18 @@ void app_main(void)
         }
         weight_g = weight_g < WEIGHT_TEST_MAX_G ? weight_g + WEIGHT_TEST_STEP_G : 0;
         vTaskDelayUntil(&last_update, pdMS_TO_TICKS(WEIGHT_TEST_INTERVAL_MS));
+    }
+#elif FEEDER_ENABLE_HX711
+    while (true) {
+        feeder_hardware_snapshot_t snapshot;
+        if (mqtt_connected &&
+            feeder_hardware_get_snapshot(&snapshot) == ESP_OK && snapshot.weight_valid) {
+            char params[64];
+            snprintf(params, sizeof(params), "{\"aif_weight\":{\"value\":%.0f}}",
+                     snapshot.weight_g);
+            publish_feeder_properties(params);
+        }
+        vTaskDelay(pdMS_TO_TICKS(WEIGHT_REPORT_INTERVAL_MS));
     }
 #else
     while (true) {

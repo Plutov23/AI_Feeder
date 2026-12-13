@@ -63,7 +63,10 @@ esp_err_t hx711_read_raw(hx711_t *device, int32_t *raw_value)
         return ESP_ERR_INVALID_STATE;
     }
 
-    FEEDER_RETURN_ON_ERROR(HX711, hx711_wait_ready(device), "等待 DOUT 就绪失败");
+    esp_err_t err = hx711_wait_ready(device);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     uint32_t value = 0;
 
@@ -105,8 +108,10 @@ esp_err_t hx711_read_average(
     int64_t sum = 0;
     for (uint8_t sample = 0; sample < sample_count; sample++) {
         int32_t raw_value = 0;
-        FEEDER_RETURN_ON_ERROR(HX711, hx711_read_raw(device, &raw_value),
-                               "读取样本失败");
+        esp_err_t err = hx711_read_raw(device, &raw_value);
+        if (err != ESP_OK) {
+            return err;
+        }
         sum += raw_value;
     }
 
@@ -122,8 +127,10 @@ esp_err_t hx711_read_average(
 esp_err_t hx711_tare(hx711_t *device, uint8_t sample_count)
 {
     int32_t offset = 0;
-    FEEDER_RETURN_ON_ERROR(HX711, hx711_read_average(device, sample_count, &offset),
-                           "读取去皮基准失败");
+    esp_err_t err = hx711_read_average(device, sample_count, &offset);
+    if (err != ESP_OK) {
+        return err;
+    }
     device->offset = offset;
     return ESP_OK;
 }

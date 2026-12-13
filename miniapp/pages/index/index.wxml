@@ -25,7 +25,7 @@
       <view class="panel readings">
         <view class="reading">
           <text class="field-label">当前余粮</text>
-          <view wx:if="{{weightSensorEnabled}}" class="reading-value">
+          <view wx:if="{{cloudConnected && deviceStatus === '1' && feederData.hasWeight}}" class="reading-value">
             <text class="numeric">{{feederData.weight}}</text>
             <text wx:if="{{feederData.hasWeight}}" class="field-label">g</text>
           </view>
@@ -79,7 +79,7 @@
     <view wx:else class="content content-width analysis-content">
       <view class="page-heading">
         <view>
-          <view class="page-title">AI 喂养分析</view>
+          <view class="page-title">AI 宠物照护</view>
           <view wx:if="{{lastAnalysisTime}}" class="caption">最近分析 {{lastAnalysisTime}}</view>
         </view>
       </view>
@@ -110,7 +110,7 @@
           </view>
           <view class="detail-row bordered">
             <text>当前余粮</text>
-            <text>{{weightSensorEnabled ? (feederData.hasWeight ? feederData.weight + ' g' : '等待设备上报') : '待接入称重'}}</text>
+            <text>{{cloudConnected && deviceStatus === '1' && feederData.hasWeight ? feederData.weight + ' g' : '待接入称重'}}</text>
           </view>
         </view>
       </view>
@@ -120,13 +120,13 @@
         <block wx:else>
           <text wx:if="{{aiAnalysis}}" class="analysis-message analysis-text" user-select>{{aiAnalysis}}</text>
           <text wx:if="{{analysisStatus}}" class="caption analysis-status">{{analysisStatus}}</text>
-          <text wx:elif="{{!aiAnalysis}}" class="analysis-message">{{deviceStatus === '1' ? '分析内容来自今日设备记录' : '设备上线后可分析'}}</text>
+          <text wx:elif="{{!aiAnalysis}}" class="analysis-message">{{deviceStatus === '1' ? '解读今日设备记录，给出日常照护建议' : '设备上线后可分析'}}</text>
         </block>
       </view>
 
       <button class="primary-button" bindtap="analyzeWithDeepSeek"
         loading="{{isAnalyzing}}" disabled="{{isAnalyzing || deviceStatus !== '1' || !dailyFeedSummary || feedHistoryError}}"
-        aria-label="分析今日记录">{{isAnalyzing ? '分析中' : '分析今日记录'}}</button>
+        aria-label="获取照护建议">{{isAnalyzing ? '分析中' : '获取照护建议'}}</button>
 
       <view>
         <view class="section-title">设备记录</view>
@@ -138,7 +138,7 @@
           </view>
           <text wx:if="{{feedHistoryError}}" class="caption">历史记录读取失败</text>
           <text wx:elif="{{!feedHistory.length}}" class="caption">{{feedHistoryLoading ? '读取中' : '今日暂无出粮记录'}}</text>
-          <block wx:if="{{weightSensorEnabled}}">
+          <block wx:if="{{weightHistoryEnabled}}">
             <view class="trend-header">
               <text class="field-label">余粮变化趋势</text>
               <text wx:if="{{weightTrend.delta}}" class="trend-value numeric">{{weightTrend.delta}}</text>

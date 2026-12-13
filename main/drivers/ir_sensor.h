@@ -11,6 +11,7 @@ typedef struct {
     gpio_num_t gpio;
     uint8_t active_level;
     uint32_t debounce_ms;
+    uint32_t min_active_ms;
     bool enable_pull_up;
 } ir_sensor_config_t;
 
@@ -19,6 +20,7 @@ typedef struct {
     bool initialized;
     bool last_raw_active;
     bool stable_active;
+    bool counted_for_presence;
     int64_t last_change_us;
     uint32_t event_count;
 } ir_sensor_t;

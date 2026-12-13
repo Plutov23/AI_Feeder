@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hx711.h"
+#include "nvs.h"
 #include "ir_sensor.h"
 #include "oled_ssd1306.h"
 #include "servo.h"
@@ -21,6 +22,8 @@ static bool test_task_started;
 
 #if FEEDER_ENABLE_HX711
 static hx711_t scale_device;
+static SemaphoreHandle_t scale_mutex;
+static bool scale_zero_ready;
 #endif
 
 #if FEEDER_ENABLE_DS1302
@@ -170,24 +173,72 @@ static void update_oled(void)
 }
 #endif
 
-static void read_hardware_once(void)
-{
 #if FEEDER_ENABLE_HX711
-    float weight_g = 0.0f;
-    esp_err_t weight_result = hx711_read_weight_g(&scale_device, &weight_g);
-    snapshot_lock();
-    current_snapshot.weight_valid = weight_result == ESP_OK;
-    if (weight_result == ESP_OK) {
-        current_snapshot.weight_g = weight_g < 0.0f ? 0.0f : weight_g;
+static esp_err_t tare_scale_locked(void)
+{
+    esp_err_t err = hx711_tare(&scale_device, FEEDER_HX711_SAMPLE_COUNT);
+    if (err != ESP_OK) {
+        return err;
     }
-    snapshot_unlock();
+    scale_zero_ready = true;
+    FEEDER_LOGI(HX711, "空秤基准已设置");
 
-    if (weight_result == ESP_OK) {
-        FEEDER_LOGI(HX711, "读取重量 | %.1f g", weight_g);
-    } else {
-        FEEDER_LOGW(HX711, "读取重量失败 | %s", esp_err_to_name(weight_result));
+#if !FEEDER_PERIPHERALS_ONLY
+    nvs_handle_t storage;
+    err = nvs_open("feeder", NVS_READWRITE, &storage);
+    if (err == ESP_OK) {
+        err = nvs_set_i32(storage, "hx711_zero", scale_device.offset);
+        if (err == ESP_OK) {
+            err = nvs_commit(storage);
+        }
+        nvs_close(storage);
+    }
+    if (err != ESP_OK) {
+        FEEDER_LOGW(HX711, "无法保存空秤基准 | %s", esp_err_to_name(err));
     }
 #endif
+    return ESP_OK;
+}
+
+static void start_scale_sampling(void *argument)
+{
+    (void)argument;
+    bool waiting = false;
+    while (true) {
+        int32_t raw = 0;
+        float weight_g = 0.0f;
+        xSemaphoreTake(scale_mutex, portMAX_DELAY);
+        esp_err_t err;
+        if (scale_zero_ready) {
+            err = hx711_read_average(&scale_device, 3, &raw);
+            if (err == ESP_OK) {
+                weight_g = (raw - scale_device.offset) / scale_device.config.scale;
+            }
+        } else {
+            err = tare_scale_locked();
+        }
+        xSemaphoreGive(scale_mutex);
+
+        snapshot_lock();
+        current_snapshot.weight_valid = err == ESP_OK;
+        if (err == ESP_OK) {
+            current_snapshot.weight_g = weight_g < 0.0f ? 0.0f : weight_g;
+        }
+        snapshot_unlock();
+        if (err == ESP_OK) {
+            waiting = false;
+            FEEDER_LOGI(HX711, "读取重量 | %.1f g", weight_g);
+        } else if (!waiting) {
+            waiting = true;
+            FEEDER_LOGW(HX711, "等待称重模块 | %s", esp_err_to_name(err));
+        }
+        vTaskDelay(pdMS_TO_TICKS(FEEDER_HX711_POLL_MS));
+    }
+}
+#endif
+
+static void read_hardware_once(void)
+{
 
 #if FEEDER_ENABLE_DS1302
     ds1302_datetime_t time = {0};
@@ -249,6 +300,10 @@ static void hardware_test_task(void *argument)
             current_snapshot.infrared_active = infrared_active;
             current_snapshot.feeding_event_count = event_count;
             snapshot_unlock();
+
+            if (new_event) {
+                FEEDER_LOGI(IR, "有效遮挡 | 本次开机累计=%" PRIu32, event_count);
+            }
 
             if (!infrared_status_reported ||
                 infrared_active != last_infrared_active) {
@@ -317,9 +372,27 @@ esp_err_t feeder_hardware_init(void)
     };
     esp_err_t hx711_result = hx711_init(&scale_device, &hx711_config);
     if (hx711_result == ESP_OK) {
-        FEEDER_LOGI(HX711, "初始化完成 | DOUT=GPIO%d, SCK=GPIO%d",
-                    FEEDER_HX711_DOUT_GPIO, FEEDER_HX711_SCK_GPIO);
-    } else {
+        scale_mutex = xSemaphoreCreateMutex();
+        if (scale_mutex == NULL) {
+            hx711_result = ESP_ERR_NO_MEM;
+        } else {
+#if !FEEDER_PERIPHERALS_ONLY
+            nvs_handle_t storage;
+            if (nvs_open("feeder", NVS_READONLY, &storage) == ESP_OK) {
+                int32_t offset;
+                if (nvs_get_i32(storage, "hx711_zero", &offset) == ESP_OK) {
+                    hx711_set_offset(&scale_device, offset);
+                    scale_zero_ready = true;
+                }
+                nvs_close(storage);
+            }
+#endif
+            if (xTaskCreate(start_scale_sampling, "scale", 3072, NULL, 3, NULL) != pdPASS) {
+                hx711_result = ESP_ERR_NO_MEM;
+            }
+        }
+    }
+    if (hx711_result != ESP_OK) {
         FEEDER_LOGE(HX711, "初始化失败 | %s", esp_err_to_name(hx711_result));
         first_error = hx711_result;
     }
@@ -363,6 +436,7 @@ esp_err_t feeder_hardware_init(void)
         .gpio = FEEDER_IR_GPIO,
         .active_level = FEEDER_IR_ACTIVE_LEVEL,
         .debounce_ms = FEEDER_IR_DEBOUNCE_MS,
+        .min_active_ms = FEEDER_IR_MIN_ACTIVE_MS,
         .enable_pull_up = true,
     };
     esp_err_t ir_result = ir_sensor_init(&infrared_sensor, &ir_config);
@@ -481,15 +555,12 @@ esp_err_t feeder_hardware_get_snapshot(feeder_hardware_snapshot_t *snapshot)
 esp_err_t feeder_hardware_tare_scale(void)
 {
 #if FEEDER_ENABLE_HX711
-    esp_err_t result = hx711_tare(
-        &scale_device,
-        FEEDER_HX711_SAMPLE_COUNT
-    );
-    if (result == ESP_OK) {
-        FEEDER_LOGI(HX711, "去皮完成 | 样本=%u", (unsigned)FEEDER_HX711_SAMPLE_COUNT);
-    } else {
-        FEEDER_LOGW(HX711, "去皮失败 | %s", esp_err_to_name(result));
+    if (scale_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
+    xSemaphoreTake(scale_mutex, portMAX_DELAY);
+    esp_err_t result = tare_scale_locked();
+    xSemaphoreGive(scale_mutex);
     return result;
 #else
     return ESP_ERR_NOT_SUPPORTED;
