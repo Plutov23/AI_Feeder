@@ -3,6 +3,8 @@ const WEIGHT_MAX_AGE_MS = 15000
 const FEEDER_PROPERTIES = Object.freeze({
   weight: WEIGHT_PROPERTY,
   count: 'aif_count',
+  presenceSeconds: 'aif_ir_seconds',
+  presenceEvent: 'aif_ir_event',
   time: 'aif_time',
   timer: 'aif_timer',
   feed: 'aif_feed',
@@ -16,11 +18,85 @@ function readDailyAnalysis(value) {
   return match ? { id: match[1], date: match[2], state: match[3], text: match[4] } : null
 }
 
+function formatCareAdvice(value) {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const lines = value.trim().split(/\r?\n/)
+  const meal = /^@meal:(-1\.0|\d+\.\d),(-1\.0|\d+\.\d),(-|\d{2}:\d{2}),(-|\d{2}:\d{2}),(-1|\d+),(-1|\d+),(-1|\d+)$/.exec(lines[0])
+  if (meal) {
+    const [, first, current, from, to, visits, dwell, yesterday] = meal
+    lines.shift()
+    const sentences = []
+    if (Number(first) >= 0 && Number(current) >= 0 && from !== '-' && to !== '-') {
+      const delta = Number((Number(current) - Number(first)).toFixed(1))
+      const change = delta < 0 ? `净少了 ${-delta} 克`
+        : (delta > 0 ? `净多了 ${delta} 克` : '没有净变化')
+      sentences.push(`今天 ${from} 到 ${to}，测到的粮食重量${change}。`)
+    } else if (Number(current) >= 0) {
+      sentences.push(`现在称到 ${Number(current)} 克，今天的重量记录还不足以比较变化。`)
+    } else {
+      sentences.push('暂未获取余粮读数，今天的粮重变化暂时未知。')
+    }
+    if (Number(visits) >= 0) {
+      sentences.push(Number(visits) === 0 ? '今天暂未记录到有效靠近食盆。'
+        : `今天记录到宠物靠近食盆 ${visits} 次。`)
+    } else {
+      sentences.push('今天暂未获取靠近食盆的次数。')
+    }
+    const duration = seconds => {
+      const minutes = Math.floor(seconds / 60)
+      const rest = seconds % 60
+      return minutes ? `${minutes} 分钟${rest ? ` ${rest} 秒` : ''}` : `${rest} 秒`
+    }
+    if (Number(dwell) >= 0) {
+      const change = Number(yesterday) < 0 ? null : Number(dwell) - Number(yesterday)
+      if (Number(dwell) > 0) sentences.push(`已结束的停留累计约 ${duration(Number(dwell))}。`)
+      else if (Number(visits) > 0) sentences.push('停留时长要等离开食盆后才计入。')
+      if (change) sentences.push(`比昨天同一时段${change > 0 ? '长' : '短'}约 ${duration(Math.abs(change))}。`)
+      else if (change === null) sentences.push('暂没有昨天同一时段的停留记录可以比较。')
+    } else {
+      sentences.push('停留时长暂未获取。')
+    }
+    return { summary: sentences.join(''), text: lines.join('\n').trim() }
+  }
+  const snapshot = /^@facts:(\d+),(\d+),(\d+),(\d+),(-1|\d+),(-1\.0|\d+\.\d),(-|\d{2}:\d{2}),([01]),([01])$/.exec(lines[0])
+  const facts = []
+  if (snapshot) {
+    lines.shift()
+    const [, manualOk, manualFail, timerOk, timerFail, ir, weight, lastTime, timer, ok] = snapshot
+    facts.push(
+      { label: '手动出粮', value: `完成 ${manualOk} · 失败 ${manualFail}` },
+      { label: '定时出粮', value: `完成 ${timerOk} · 失败 ${timerFail}` },
+      { label: '有效遮挡', value: Number(ir) < 0 ? '暂无读数' : ir + ' 次' },
+      { label: 'HX711 实测余粮', value: Number(weight) < 0 ? '暂未获取' : Number(weight) + ' g' }
+    )
+    if (lastTime !== '-') {
+      facts.push({
+        label: '最近出粮',
+        value: `${lastTime} · ${timer === '1' ? '定时' : '手动'}${ok === '1' ? '完成' : '失败'}`
+      })
+    }
+  }
+  const advice = lines.find(line => /^照护建议[：:]/.test(line.trim()))
+  const reason = lines.find(line => /^(为什么|今日观察)[：:]/.test(line.trim()))
+  if (snapshot && advice && reason) {
+    return { advice: advice.trim().replace(/^照护建议[：:]\s*/, ''),
+      reason: reason.trim().replace(/^(为什么|今日观察)[：:]\s*/, ''), facts }
+  }
+  return { text: lines.join('\n'), facts }
+}
+
 function readNumber(value) {
   if (typeof value !== 'number' &&
       (typeof value !== 'string' || value.trim() === '')) return null
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 ? number : null
+}
+
+function readTimedNumber(property, start, end) {
+  const time = reportTimestamp(property?.time)
+  const value = readNumber(property?.value)
+  return time !== null && time >= start && time <= end && value !== null
+    ? { time, value } : null
 }
 
 function reportTimestamp(value) {
@@ -124,6 +200,32 @@ function readFeedHistory(items, start, end) {
   }).reverse()
 }
 
+function readPresenceHistory(items, start, end) {
+  const visits = new Map()
+  for (const item of items) {
+    let visit
+    try {
+      if (typeof item?.value !== 'string' || item.value.length > 128) continue
+      visit = JSON.parse(item.value)
+    } catch {
+      continue
+    }
+    const time = reportTimestamp(visit?.at)
+    if (time === null || time < start || time > end ||
+        typeof visit.id !== 'string' || !/^ir-[0-9a-f]{8}$/.test(visit.id) ||
+        !Number.isInteger(visit.ms) || visit.ms < 2000 || visits.has(visit.id)) continue
+    const duration = Math.round(visit.ms / 1000)
+    const minutes = Math.floor(duration / 60)
+    const seconds = duration % 60
+    visits.set(visit.id, {
+      id: visit.id,
+      endedAt: time,
+      duration: minutes ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`
+    })
+  }
+  return [...visits.values()].sort((a, b) => b.endedAt - a.endedAt)
+}
+
 function summarizeFeedHistory(records) {
   const manual = { completed: 0, failed: 0 }
   const scheduled = { completed: 0, failed: 0 }
@@ -220,5 +322,6 @@ function formatFeederAnalysis(reply) {
 
 module.exports = {
   FEEDER_PROPERTIES, WEIGHT_PROPERTY, readFeederProperties, readFeedHistory, reportTimestamp, readDailyAnalysis,
-  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis, readRecentWeightGrams
+  summarizeFeedHistory, summarizeWeightHistory, formatFeederAnalysis, readRecentWeightGrams, formatCareAdvice,
+  readTimedNumber, readPresenceHistory
 }

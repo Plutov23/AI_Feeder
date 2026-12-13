@@ -22,6 +22,10 @@ typedef struct {
     bool stable_active;
     bool counted_for_presence;
     int64_t last_change_us;
+    int64_t qualified_since_us;
+    uint64_t completed_presence_us;
+    uint32_t completed_presence_count;
+    uint32_t last_presence_ms;
     uint32_t event_count;
 } ir_sensor_t;
 

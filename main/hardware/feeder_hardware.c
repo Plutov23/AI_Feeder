@@ -8,6 +8,7 @@
 #include "feeder_board_config.h"
 #include "feeder_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hx711.h"
@@ -32,6 +33,7 @@ static ds1302_t rtc_device;
 
 #if FEEDER_ENABLE_IR_SENSOR
 static ir_sensor_t infrared_sensor;
+static QueueHandle_t ir_visit_queue;
 #endif
 
 #if FEEDER_ENABLE_OLED
@@ -288,6 +290,7 @@ static void hardware_test_task(void *argument)
 #if FEEDER_ENABLE_IR_SENSOR
     bool infrared_status_reported = false;
     bool last_infrared_active = false;
+    uint32_t last_completed_count = 0;
 #endif
 
     while (true) {
@@ -299,7 +302,25 @@ static void hardware_test_task(void *argument)
             snapshot_lock();
             current_snapshot.infrared_active = infrared_active;
             current_snapshot.feeding_event_count = event_count;
+            current_snapshot.infrared_completed_us = infrared_sensor.completed_presence_us;
+            bool rtc_valid = current_snapshot.rtc_valid;
+            feeder_ir_visit_t visit = {
+                .ended_at = current_snapshot.time,
+                .duration_ms = infrared_sensor.last_presence_ms,
+            };
             snapshot_unlock();
+
+            if (infrared_sensor.completed_presence_count != last_completed_count) {
+                last_completed_count = infrared_sensor.completed_presence_count;
+                FEEDER_LOGI(IR, "本次红外遮挡结束 | 停留 %.3f 秒（%" PRIu32 " ms）",
+                            visit.duration_ms / 1000.0, visit.duration_ms);
+                if (!rtc_valid) {
+                    FEEDER_LOGW(IR, "RTC 尚无有效时间，无法保存本次停留明细");
+                } else if (ir_visit_queue == NULL ||
+                           xQueueSend(ir_visit_queue, &visit, 0) != pdTRUE) {
+                    FEEDER_LOGW(IR, "停留采集队列不可用");
+                }
+            }
 
             if (new_event) {
                 FEEDER_LOGI(IR, "有效遮挡 | 本次开机累计=%" PRIu32, event_count);
@@ -441,6 +462,10 @@ esp_err_t feeder_hardware_init(void)
     };
     esp_err_t ir_result = ir_sensor_init(&infrared_sensor, &ir_config);
     if (ir_result == ESP_OK) {
+        ir_visit_queue = xQueueCreate(8, sizeof(feeder_ir_visit_t));
+        if (ir_visit_queue == NULL) {
+            FEEDER_LOGE(IR, "无法创建停留采集队列");
+        }
         FEEDER_LOGI(IR, "初始化完成 | GPIO%d, 有效电平=%d, 防抖=%u ms",
                     FEEDER_IR_GPIO, FEEDER_IR_ACTIVE_LEVEL,
                     (unsigned)FEEDER_IR_DEBOUNCE_MS);
@@ -550,6 +575,17 @@ esp_err_t feeder_hardware_get_snapshot(feeder_hardware_snapshot_t *snapshot)
     *snapshot = current_snapshot;
     snapshot_unlock();
     return ESP_OK;
+}
+
+bool feeder_hardware_take_ir_visit(feeder_ir_visit_t *visit)
+{
+#if FEEDER_ENABLE_IR_SENSOR
+    return visit != NULL && ir_visit_queue != NULL &&
+           xQueueReceive(ir_visit_queue, visit, 0) == pdTRUE;
+#else
+    (void)visit;
+    return false;
+#endif
 }
 
 esp_err_t feeder_hardware_tare_scale(void)

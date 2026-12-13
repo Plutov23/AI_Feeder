@@ -275,6 +275,24 @@ page {
   background: var(--accent-soft);
 }
 
+.care-advice {
+  margin-top: 6px;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 27px;
+  overflow-wrap: anywhere;
+}
+
+.care-evidence {
+  border-top: 1px solid var(--line);
+  padding: 12px 18px 16px;
+}
+
+.care-narrative {
+  display: block;
+  margin-top: 6px;
+}
+
 .analysis-conclusion {
   font-size: 21px;
   font-weight: 700;

@@ -31,6 +31,10 @@ esp_err_t ir_sensor_init(
     sensor->stable_active = active;
     sensor->counted_for_presence = active;
     sensor->last_change_us = esp_timer_get_time();
+    sensor->qualified_since_us = -1;
+    sensor->completed_presence_us = 0;
+    sensor->completed_presence_count = 0;
+    sensor->last_presence_ms = 0;
     sensor->event_count = 0;
     return ESP_OK;
 }
@@ -56,6 +60,13 @@ esp_err_t ir_sensor_poll(ir_sensor_t *sensor, bool *new_event)
         now_us - sensor->last_change_us >= debounce_us) {
         sensor->stable_active = raw_active;
         if (!raw_active) {
+            if (sensor->qualified_since_us >= 0) {
+                uint64_t duration_us = sensor->last_change_us - sensor->qualified_since_us;
+                sensor->completed_presence_us += duration_us;
+                sensor->last_presence_ms = (uint32_t)(duration_us / 1000);
+                sensor->completed_presence_count++;
+                sensor->qualified_since_us = -1;
+            }
             sensor->counted_for_presence = false;
         }
     }
@@ -64,6 +75,7 @@ esp_err_t ir_sensor_poll(ir_sensor_t *sensor, bool *new_event)
     if (sensor->stable_active && raw_active && !sensor->counted_for_presence &&
         now_us - sensor->last_change_us >= min_active_us) {
         sensor->counted_for_presence = true;
+        sensor->qualified_since_us = sensor->last_change_us;
         sensor->event_count++;
         *new_event = true;
     }

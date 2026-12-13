@@ -79,6 +79,7 @@ void app_main(void)
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
 #include "feeder_hardware.h"
 #include "freertos/FreeRTOS.h"
@@ -97,6 +98,7 @@ void app_main(void)
 #define AI_INPUT_MAX_LENGTH 256
 #define AI_TEXT_BUFFER_SIZE 448
 #define AI_WEIGHT_NOTE_SIZE 64
+#define AI_FACTS_SIZE 104
 #define AI_ID_MAX_LENGTH 32
 #define DEEPSEEK_MAX_RETRIES 3
 #define DEEPSEEK_RETRY_DELAY_MS 3000
@@ -110,6 +112,11 @@ void app_main(void)
 #define SCHEDULE_RTC_OFFSET "+08:00"
 #define IR_REPORT_POLL_MS 250
 #define IR_REPORT_REFRESH_MS 60000
+#define IR_SECONDS_BITS 17
+#define IR_SECONDS_MASK ((1UL << IR_SECONDS_BITS) - 1)
+#define IR_DAILY_SECONDS_MAX 86400
+#define IR_VISIT_QUEUE_LIMIT 32
+#define IR_VISIT_RETRY_MS 15000
 #define WEIGHT_TEST_INTERVAL_MS 2000
 #define WEIGHT_TEST_STEP_G 100
 #define WEIGHT_TEST_MAX_G 1000
@@ -136,13 +143,17 @@ static atomic_uint mqtt_connection_count;
 static atomic_uint saved_schedule = SCHEDULE_DEFAULT_MINUTE;
 static atomic_ulong pending_schedule_post;
 static atomic_ulong confirmed_schedule_post;
+#if FEEDER_ENABLE_IR_SENSOR
+static atomic_ulong pending_ir_post;
+static atomic_ulong confirmed_ir_post;
+#endif
 static int wifi_retry_count;
 static atomic_ulong message_id = 1;
 static struct {
     char id[AI_ID_MAX_LENGTH + 1];
     char date[11];
     char prompt[640];
-    char weight_note[AI_WEIGHT_NOTE_SIZE];
+    char facts[AI_FACTS_SIZE];
 } active_analysis;
 
 static void copy_utf8_truncated(
@@ -325,15 +336,15 @@ static char *create_deepseek_request(const char *prompt)
     cJSON_AddStringToObject(
         system_message,
         "content",
-        "你是宠物日常照护助手。用简短中文写两行，总共不超过110字。"
-        "第一行以「今日观察：」开头，只概括给定的设备记录，不能编造数字或趋势。"
-        "出粮回执只表示舵机动作，红外次数只表示检测事件，不能判断宠物吃了多少。"
-        "第二行以「照护建议：」开头，给一两项主人现在能做的事。"
-        "有动作失败时优先建议检查出粮口或粮仓；否则可建议直接查看食盆，观察宠物实际进食。"
-        "HX711 当前余粮仅为单次实测，使用它给出查看余粮的建议，不能推算摄入量、出粮量或食欲。"
-        "余粮缺少读数时不猜测。界面单独展示余粮状态，无需重复其数值。"
-        "缺少读数时明确说缺少数据。观察到持续食欲异常时可建议咨询兽医。"
-        "不要推断宠物健康、给出诊断、药物、剂量或具体喂食量。"
+        "你是猫咪日常照护助手。像跟猫主人说话一样，用两句简短中文建议，不加标题。"
+        "页面已经显示重量变化和停留次数，不要重复任何克数、秒数、次数或罗列重量变化原因。"
+        "结合粮食变化和靠近食盆的行为，用‘下一餐可以看看…’指出一件值得主人亲眼核对的事。"
+        "粮重减少可能来自进食、出粮、撒漏或人为取走，不能说成已经吃掉的克数。"
+        "红外停留表示靠近食盆线索，不能确认是哪只宠物或一直在进食。"
+        "只有提供昨天同一时段的数据才可说停留比昨天长或短，两者都不能单独说明食欲异常。"
+        "停留变长但粮重变化小，可建议看看猫是否只是靠近或闻食；停留变短可建议观察下次是否实际吃了。"
+        "有出粮动作失败可以先检查食盆和出粮口。若主人亲眼确认猫明显不吃或吃得明显少，提醒尽快联系兽医。"
+        "不要诊断疾病、推荐药物、剂量或具体喂食量。缺少数据时说明还不能比较。"
     );
     cJSON_AddStringToObject(user_message, "role", "user");
     cJSON_AddStringToObject(user_message, "content", prompt);
@@ -472,7 +483,7 @@ static void publish_daily_analysis(const char *state, const char *text)
 static void deepseek_task(void *argument)
 {
     (void)argument;
-    char reply[AI_TEXT_BUFFER_SIZE - AI_WEIGHT_NOTE_SIZE] = "";
+    char reply[AI_TEXT_BUFFER_SIZE - AI_FACTS_SIZE - 8] = "";
     esp_err_t result = ESP_FAIL;
 
     for (int attempt = 1; attempt <= DEEPSEEK_MAX_RETRIES; attempt++) {
@@ -495,7 +506,7 @@ static void deepseek_task(void *argument)
 
     if (result == ESP_OK && reply[0] != '\0') {
         char analysis[AI_TEXT_BUFFER_SIZE];
-        snprintf(analysis, sizeof(analysis), "%s\n%s", active_analysis.weight_note, reply);
+        snprintf(analysis, sizeof(analysis), "@meal:%s\n%s", active_analysis.facts, reply);
         publish_daily_analysis("ok", analysis);
     } else {
         publish_daily_analysis("error", "AI 分析失败，请查看设备串口或稍后重试。");
@@ -585,14 +596,11 @@ static void handle_feed_command(const char *request_id, cJSON *command)
     publish_property_set_reply(request_id, 200, "feed accepted");
 }
 
-static bool publish_feeder_properties(const char *params)
+static bool enqueue_feeder_properties(const char *params, unsigned long post_id)
 {
     const char topic[] = "$sys/" ONENET_PRODUCT_ID "/" ONENET_DEVICE_NAME
                          "/thing/property/post";
     char payload[200];
-    unsigned long post_id = atomic_fetch_add_explicit(
-        &message_id, 1, memory_order_relaxed
-    );
     int length = snprintf(payload, sizeof(payload),
                           "{\"id\":\"%lu\",\"version\":\"1.0\",\"params\":%s}",
                           post_id, params);
@@ -604,51 +612,170 @@ static bool publish_feeder_properties(const char *params)
     return true;
 }
 
+static bool publish_feeder_properties(const char *params)
+{
+    unsigned long post_id = atomic_fetch_add_explicit(&message_id, 1, memory_order_relaxed);
+    return enqueue_feeder_properties(params, post_id);
+}
+
 static uint32_t rtc_day_key(const ds1302_datetime_t *time)
 {
     return (2000U + time->year) * 10000U + time->month * 100U + time->day;
 }
 
 #if FEEDER_ENABLE_IR_SENSOR
+typedef struct {
+    uint32_t id;
+    feeder_ir_visit_t visit;
+} ir_visit_record_t;
+
+typedef struct {
+    uint32_t size;
+    ir_visit_record_t records[IR_VISIT_QUEUE_LIMIT];
+} ir_visit_outbox_t;
+
+static bool save_ir_outbox(nvs_handle_t storage, const ir_visit_outbox_t *outbox)
+{
+    if (storage == 0) {
+        return true;
+    }
+    esp_err_t err = nvs_set_blob(storage, "ir_visits", outbox, sizeof(*outbox));
+    if (err == ESP_OK) {
+        err = nvs_commit(storage);
+    }
+    if (err != ESP_OK) {
+        FEEDER_LOGW(IR, "保存停留明细失败 | %s", esp_err_to_name(err));
+    }
+    return err == ESP_OK;
+}
+
+static void publish_ir_visit(const ir_visit_record_t *record)
+{
+    const ds1302_datetime_t *time = &record->visit.ended_at;
+    char params[148];
+    snprintf(params, sizeof(params),
+             "{\"aif_ir_event\":{\"value\":\"{\\\"id\\\":\\\"ir-%08" PRIx32 "\\\","
+             "\\\"at\\\":\\\"%04u-%02u-%02uT%02u:%02u:%02u" SCHEDULE_RTC_OFFSET
+             "\\\",\\\"ms\\\":%" PRIu32 "}\"}}",
+             record->id, 2000U + time->year, (unsigned)time->month,
+             (unsigned)time->day, (unsigned)time->hour, (unsigned)time->minute,
+             (unsigned)time->second, record->visit.duration_ms);
+    unsigned long post_id = atomic_fetch_add_explicit(&message_id, 1, memory_order_relaxed);
+    atomic_store(&pending_ir_post, post_id);
+    if (!enqueue_feeder_properties(params, post_id)) {
+        atomic_store(&pending_ir_post, 0);
+    }
+}
+
+static void process_ir_visits(ir_visit_outbox_t *outbox, nvs_handle_t storage,
+                              TickType_t now, TickType_t *last_attempt)
+{
+    feeder_ir_visit_t visit;
+    while (feeder_hardware_take_ir_visit(&visit)) {
+        if (outbox->size >= IR_VISIT_QUEUE_LIMIT) {
+            FEEDER_LOGW(IR, "停留明细待上报空间已满");
+            continue;
+        }
+        uint32_t id = esp_random();
+        outbox->records[outbox->size++] = (ir_visit_record_t) {
+            .id = id, .visit = visit,
+        };
+        if (storage == 0) {
+            FEEDER_LOGW(IR, "停留记录暂存于内存 | ir-%08" PRIx32, id);
+        } else if (save_ir_outbox(storage, outbox)) {
+            FEEDER_LOGI(IR, "停留记录已保存 | ir-%08" PRIx32, id);
+        }
+    }
+    unsigned long pending = atomic_load(&pending_ir_post);
+    if (outbox->size && pending && atomic_load(&confirmed_ir_post) == pending) {
+        ir_visit_outbox_t remaining = {0};
+        remaining.size = outbox->size - 1;
+        memcpy(remaining.records, outbox->records + 1,
+               remaining.size * sizeof(remaining.records[0]));
+        if (save_ir_outbox(storage, &remaining)) {
+            FEEDER_LOGI(IR, "OneNET 已确认停留记录 | ir-%08" PRIx32,
+                        outbox->records[0].id);
+            *outbox = remaining;
+            atomic_store(&pending_ir_post, 0);
+            *last_attempt = 0;
+        } else {
+            return;
+        }
+    }
+    if (outbox->size && mqtt_connected &&
+        (*last_attempt == 0 || now - *last_attempt >= pdMS_TO_TICKS(IR_VISIT_RETRY_MS))) {
+        *last_attempt = now;
+        publish_ir_visit(&outbox->records[0]);
+    } else if (outbox->size == 0) {
+        *last_attempt = 0;
+    }
+}
+
 static void infrared_report_task(void *argument)
 {
     (void)argument;
-    nvs_handle_t storage;
+    nvs_handle_t storage = 0;
     bool storage_ready = nvs_open("feeder", NVS_READWRITE, &storage) == ESP_OK;
     uint64_t stored = 0;
     if (storage_ready) {
-        esp_err_t err = nvs_get_u64(storage, "ir_daily", &stored);
+        esp_err_t err = nvs_get_u64(storage, "ir_metrics", &stored);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            uint64_t legacy = 0;
+            if (nvs_get_u64(storage, "ir_daily", &legacy) == ESP_OK) {
+                stored = ((legacy >> 32) << 33) |
+                         ((uint64_t)((uint32_t)legacy & UINT16_MAX) << IR_SECONDS_BITS);
+            }
+        }
         if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
             FEEDER_LOGW(IR, "读取已保存的红外次数失败 | %s", esp_err_to_name(err));
         }
     } else {
         FEEDER_LOGW(IR, "无法打开红外计数存储");
     }
-    uint32_t day = stored >> 32;
-    uint32_t count = (uint32_t)stored;
+    uint32_t day = stored >> 33;
+    uint32_t count = (stored >> IR_SECONDS_BITS) & UINT16_MAX;
+    uint32_t seconds = stored & IR_SECONDS_MASK;
     uint32_t previous_raw = 0;
+    uint64_t previous_seconds = 0;
     unsigned reported_connection = 0;
     uint64_t reported = UINT64_MAX;
     TickType_t last_report = 0;
+    TickType_t last_visit_attempt = 0;
+    ir_visit_outbox_t visits = {0};
+    size_t visit_size = sizeof(visits);
+    if (storage_ready &&
+        (nvs_get_blob(storage, "ir_visits", &visits, &visit_size) != ESP_OK ||
+         visit_size != sizeof(visits) || visits.size > IR_VISIT_QUEUE_LIMIT)) {
+        memset(&visits, 0, sizeof(visits));
+    }
 
     while (true) {
+        process_ir_visits(&visits, storage_ready ? storage : 0,
+                          xTaskGetTickCount(), &last_visit_attempt);
         feeder_hardware_snapshot_t snapshot;
         if (feeder_hardware_get_snapshot(&snapshot) == ESP_OK && snapshot.rtc_valid) {
             uint32_t today = rtc_day_key(&snapshot.time);
             uint32_t delta = snapshot.feeding_event_count - previous_raw;
             previous_raw = snapshot.feeding_event_count;
+            uint64_t completed = snapshot.infrared_completed_us / 1000000ULL;
+            uint64_t dwell_delta = completed - previous_seconds;
+            previous_seconds = completed;
             if (today != day) {
                 day = today;
                 count = 0;
+                seconds = 0;
             }
-            count += delta;
+            count += delta > UINT16_MAX - count ? UINT16_MAX - count : delta;
+            seconds += dwell_delta > IR_DAILY_SECONDS_MAX - seconds
+                ? IR_DAILY_SECONDS_MAX - seconds : (uint32_t)dwell_delta;
 
-            // Keep date and count together across resets.
-            uint64_t daily = ((uint64_t)day << 32) | count;
+            // Store the day with both cumulative values in one NVS entry.
+            uint64_t daily = ((uint64_t)day << 33) |
+                             ((uint64_t)count << IR_SECONDS_BITS) | seconds;
             if (daily != stored) {
                 stored = daily;
                 if (storage_ready) {
-                    esp_err_t err = nvs_set_u64(storage, "ir_daily", daily);
+                    esp_err_t err = nvs_set_u64(storage, "ir_metrics", daily);
                     if (err == ESP_OK) {
                         err = nvs_commit(storage);
                     }
@@ -664,7 +791,10 @@ static void infrared_report_task(void *argument)
                 now - last_report >= pdMS_TO_TICKS(IR_REPORT_REFRESH_MS))) {
                 char params[48];
                 snprintf(params, sizeof(params), "{\"aif_count\":{\"value\":%" PRIu32 "}}", count);
-                if (publish_feeder_properties(params)) {
+                bool count_sent = publish_feeder_properties(params);
+                snprintf(params, sizeof(params), "{\"aif_ir_seconds\":{\"value\":%" PRIu32 "}}", seconds);
+                bool duration_sent = publish_feeder_properties(params);
+                if (count_sent && duration_sent) {
                     reported = daily;
                     reported_connection = connection;
                     last_report = now;
@@ -868,20 +998,30 @@ static void publish_scheduled_record(const scheduled_feed_record_t *record)
     }
 }
 
-static void consume_schedule_post_reply(const char *data, int length)
+static void consume_property_post_reply(const char *data, int length)
 {
-    unsigned long pending = atomic_load(&pending_schedule_post);
-    if (pending == 0) {
-        return;
-    }
     cJSON *root = cJSON_ParseWithLength(data, length);
     const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "code");
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "id"));
-    char expected[16];
-    snprintf(expected, sizeof(expected), "%lu", pending);
-    if (id != NULL && strcmp(id, expected) == 0 &&
-        cJSON_IsNumber(code) && code->valueint == 200) {
-        atomic_store(&confirmed_schedule_post, pending);
+    if (id != NULL && id[0] != '\0' && strlen(id) <= 10 &&
+        strspn(id, "0123456789") == strlen(id) &&
+        cJSON_IsNumber(code)) {
+        unsigned long confirmed = strtoul(id, NULL, 10);
+        if (confirmed && code->valueint == 200 && confirmed == atomic_load(&pending_schedule_post)) {
+            atomic_store(&confirmed_schedule_post, confirmed);
+        }
+#if FEEDER_ENABLE_IR_SENSOR
+        if (confirmed && confirmed == atomic_load(&pending_ir_post)) {
+            if (code->valueint == 200) {
+                atomic_store(&confirmed_ir_post, confirmed);
+            } else {
+                const char *message = cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(root, "msg"));
+                FEEDER_LOGW(IR, "OneNET 未接收停留记录 | code=%d | %s",
+                            code->valueint, message != NULL ? message : "");
+            }
+        }
+#endif
     }
     cJSON_Delete(root);
 }
@@ -963,6 +1103,18 @@ static bool valid_analysis_count(const cJSON *value)
            value->valueint <= 1000000 && value->valuedouble == value->valueint;
 }
 
+static double read_analysis_weight(const cJSON *value)
+{
+    return cJSON_IsNumber(value) && value->valuedouble >= 0 &&
+           value->valuedouble <= 1000000 ? value->valuedouble : -1.0;
+}
+
+static int read_analysis_seconds(const cJSON *value)
+{
+    return valid_analysis_count(value) && value->valueint <= IR_DAILY_SECONDS_MAX
+        ? value->valueint : -1;
+}
+
 static bool read_analysis_totals(const cJSON *value, int totals[2])
 {
     if (!cJSON_IsArray(value) || cJSON_GetArraySize(value) != 2) {
@@ -1030,21 +1182,43 @@ static void handle_daily_analysis(const char *request_id, const cJSON *property)
                  cJSON_IsTrue(last_timer) ? "定时出粮" : "手动出粮",
                  cJSON_IsTrue(last_ok) ? "动作完成" : "动作失败");
     }
-    const cJSON *weight = cJSON_GetObjectItemCaseSensitive(root, "weight_g");
-    if (cJSON_IsNumber(weight) && weight->valuedouble >= 0 &&
-        weight->valuedouble <= 1000000) {
-        snprintf(active_analysis.weight_note, sizeof(active_analysis.weight_note),
-                 "当前余粮：%.1f g（HX711 实测）", weight->valuedouble);
-    } else {
-        strlcpy(active_analysis.weight_note, "暂未获取余粮读数。",
-                sizeof(active_analysis.weight_note));
+    double end_g = read_analysis_weight(cJSON_GetObjectItemCaseSensitive(root, "weight_g"));
+    double start_g = read_analysis_weight(cJSON_GetObjectItemCaseSensitive(root, "base_g"));
+    const char *from = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "from"));
+    const char *to = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "to"));
+    unsigned from_minute, to_minute;
+    bool has_window = start_g >= 0 && end_g >= 0 &&
+                      parse_schedule_time(from, &from_minute) &&
+                      parse_schedule_time(to, &to_minute) && from_minute <= to_minute;
+    int dwell = read_analysis_seconds(cJSON_GetObjectItemCaseSensitive(root, "ir_s"));
+    int yesterday = read_analysis_seconds(cJSON_GetObjectItemCaseSensitive(root, "prev_s"));
+    int visits = cJSON_IsNumber(ir) ? ir->valueint : -1;
+    char weight_note[128] = "今日称重记录不足，无法比较粮重变化。";
+    if (has_window) {
+        snprintf(weight_note, sizeof(weight_note),
+                 "%s 至 %s，粮重从 %.1f 克变为 %.1f 克，后减前 %.1f 克。",
+                 from, to, start_g, end_g, end_g - start_g);
+    } else if (end_g >= 0) {
+        snprintf(weight_note, sizeof(weight_note), "当前余粮 %.1f 克，无法比较今日变化。", end_g);
     }
+    char duration_note[140] = "今日停留时长暂无记录。";
+    if (dwell >= 0 && yesterday >= 0) {
+        snprintf(duration_note, sizeof(duration_note),
+                 "今日累计停留 %d 秒，昨天同一时段 %d 秒。", dwell, yesterday);
+    } else if (dwell >= 0) {
+        snprintf(duration_note, sizeof(duration_note),
+                 "今日累计停留 %d 秒，昨天同一时段暂无可比记录。", dwell);
+    }
+    snprintf(active_analysis.facts, sizeof(active_analysis.facts),
+             "%.1f,%.1f,%s,%s,%d,%d,%d",
+             has_window ? start_g : -1.0, end_g,
+             has_window ? from : "-", has_window ? to : "-", visits, dwell, yesterday);
     snprintf(active_analysis.prompt, sizeof(active_analysis.prompt),
              "日期 %s。手动出粮动作完成 %d 次，失败 %d 次。"
              "定时出粮动作完成 %d 次，失败 %d 次。红外检测 %s。最近出粮记录 %s。"
-             "%s",
+             "%s%s",
              active_analysis.date, manual[0], manual[1], timer[0], timer[1],
-             infrared, latest, active_analysis.weight_note);
+             infrared, latest, weight_note, duration_note);
     cJSON_Delete(root);
 
     publish_daily_analysis("running", "");
@@ -1266,7 +1440,7 @@ static void mqtt_event_handler(
                 const char post_reply_topic[] = "$sys/" ONENET_PRODUCT_ID "/"
                     ONENET_DEVICE_NAME "/thing/property/post/reply";
                 if (topic_equals(event, post_reply_topic)) {
-                    consume_schedule_post_reply(event->data, event->data_len);
+                    consume_property_post_reply(event->data, event->data_len);
                 }
                 FEEDER_LOGI(
                     ONENET,

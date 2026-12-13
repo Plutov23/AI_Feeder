@@ -33,11 +33,27 @@
         </view>
         <view class="metric-divider"></view>
         <view class="reading">
-          <text class="field-label">今日红外检测次数</text>
+          <text class="field-label">今日靠近食盆次数</text>
           <view class="reading-value">
             <text class="numeric">{{feederData.count}}</text>
             <text wx:if="{{feederData.hasCount}}" class="field-label">次</text>
           </view>
+        </view>
+      </view>
+
+      <view>
+        <view class="section-title">今日食盆停留记录</view>
+        <view class="panel evidence-panel">
+          <text class="caption">离开食盆后记录本次停留。</text>
+          <view wx:for="{{presenceHistory}}" wx:key="id" class="detail-row bordered">
+            <text class="numeric">{{item.endLabel}} 离开</text>
+            <text>停留 {{item.duration}}</text>
+          </view>
+          <text wx:if="{{presenceHistoryError}}" class="caption">暂无法读取停留记录</text>
+          <text wx:elif="{{presenceHistoryNotice}}" class="caption">{{presenceHistoryNotice}}</text>
+          <text wx:elif="{{!presenceHistory.length}}" class="caption">{{presenceHistoryLoading ? '正在读取' : '今天还没有已结束的停留记录'}}</text>
+          <button wx:if="{{presenceHistoryMore}}" class="analysis-details-button"
+            aria-expanded="{{presenceHistoryExpanded}}" bindtap="togglePresenceHistory">{{presenceHistoryExpanded ? '收起记录' : '查看今日全部记录'}}</button>
         </view>
       </view>
 
@@ -84,43 +100,23 @@
         </view>
       </view>
 
-      <view>
-        <view class="section-title">今日喂食报告</view>
-        <view class="panel evidence-panel">
-          <text wx:if="{{feedHistoryError}}" class="caption">出粮统计读取失败</text>
-          <text wx:elif="{{!dailyFeedSummary}}" class="caption">正在读取出粮统计</text>
-          <block wx:else>
-            <view class="detail-row">
-              <text>手动出粮</text>
-              <text>完成 {{dailyFeedSummary.manual.completed}} 次 · 失败 {{dailyFeedSummary.manual.failed}} 次</text>
-            </view>
-            <view class="detail-row bordered">
-              <text>定时出粮</text>
-              <text>完成 {{dailyFeedSummary.scheduled.completed}} 次 · 失败 {{dailyFeedSummary.scheduled.failed}} 次</text>
-            </view>
-            <view class="detail-row bordered">
-              <text>最近一次出粮</text>
-              <text wx:if="{{dailyFeedSummary.latest}}">{{dailyFeedSummary.latest.displayTime}} · {{dailyFeedSummary.latest.source}} · {{dailyFeedSummary.latest.result}}</text>
-              <text wx:else>今日暂无记录</text>
-            </view>
-          </block>
-          <view class="detail-row bordered">
-            <text>今日红外检测</text>
-            <text>{{cloudConnected ? (feederData.hasCount ? feederData.count + ' 次' : '等待设备上报') : cloudStatus}}</text>
-          </view>
-          <view class="detail-row bordered">
-            <text>当前余粮</text>
-            <text>{{cloudConnected && deviceStatus === '1' && feederData.hasWeight ? feederData.weight + ' g' : '待接入称重'}}</text>
-          </view>
-        </view>
-      </view>
-
       <view class="panel analysis-panel">
         <text wx:if="{{isAnalyzing}}" class="analysis-message">{{analysisStatus}}</text>
         <block wx:else>
-          <text wx:if="{{aiAnalysis}}" class="analysis-message analysis-text" user-select>{{aiAnalysis}}</text>
+          <block wx:if="{{aiAnalysis}}">
+            <view wx:if="{{aiAnalysis.summary}}" class="analysis-summary">
+              <text class="analysis-fact-label">今天的喂食小结</text>
+              <view class="care-advice">{{aiAnalysis.summary}}</view>
+              <text class="caption care-narrative">粮重变化和红外停留是观察线索，不能确认猫实际吃了多少。</text>
+            </view>
+            <view wx:if="{{aiAnalysis.text || aiAnalysis.advice}}" class="care-evidence">
+              <text class="analysis-fact-label">AI 照护建议</text>
+              <text class="analysis-text care-narrative" user-select>{{aiAnalysis.text || aiAnalysis.advice}}</text>
+              <text wx:if="{{aiAnalysis.reason}}" class="analysis-text care-narrative" user-select>{{aiAnalysis.reason}}</text>
+            </view>
+          </block>
           <text wx:if="{{analysisStatus}}" class="caption analysis-status">{{analysisStatus}}</text>
-          <text wx:elif="{{!aiAnalysis}}" class="analysis-message">{{deviceStatus === '1' ? '解读今日设备记录，给出日常照护建议' : '设备上线后可分析'}}</text>
+          <text wx:elif="{{!aiAnalysis}}" class="analysis-message">{{deviceStatus === '1' ? '查看今天粮食少了多少，猫咪在食盆边待了多久' : '设备上线后可分析'}}</text>
         </block>
       </view>
 
